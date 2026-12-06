@@ -1,4 +1,3 @@
-import { app } from 'electron'
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -80,15 +79,22 @@ function withSettingDefaults(raw: Partial<Settings> | undefined): Settings {
   }
 }
 
+export interface StorePaths {
+  userDataDir: string
+  appDataDir?: string
+}
+
 /**
  * Tiny dependency-free persistence layer. The whole dataset is held in memory and
  * written atomically (temp file + rename) with debounced saves, so rapid updates
  * (e.g. playback position ticks) never thrash the disk.
  */
 export class Store {
+  private readonly userDataDir: string
   private readonly file: string
   private readonly legacyFile: string
   private readonly backupFile: string
+  private readonly legacyCandidates: string[]
   private data: AppData = defaultData()
   private historyMap = new Map<string, HistoryEntry>()
   private loaded = false
@@ -99,6 +105,16 @@ export class Store {
   private isStructuralDirty = false
   private lastBackupAt = 0
 
+  getWindowMaximized(): boolean {
+    return Boolean(this.data.windowMaximized)
+  }
+
+  setWindowMaximized(maximized: boolean): void {
+    if (this.data.windowMaximized === maximized) return
+    this.data.windowMaximized = maximized
+    this.scheduleSave(false)
+  }
+
   private rebuildHistoryIndex(): void {
     this.historyMap.clear()
     for (const h of this.data.history) {
@@ -106,22 +122,24 @@ export class Store {
     }
   }
 
-  constructor() {
-    this.file = join(app.getPath('userData'), 'viewflux-data.json')
-    this.legacyFile = join(app.getPath('userData'), 'libretube-data.json')
+  constructor(paths: StorePaths) {
+    this.userDataDir = paths.userDataDir
+    this.file = join(paths.userDataDir, 'viewflux-data.json')
+    this.legacyFile = join(paths.userDataDir, 'libretube-data.json')
     this.backupFile = `${this.file}.bak`
+    this.legacyCandidates = paths.appDataDir
+      ? [
+          join(paths.appDataDir, 'libretube-desktop', 'viewflux-data.json'),
+          join(paths.appDataDir, 'libretube-desktop', 'libretube-data.json')
+        ]
+      : []
     this.loadPromise = this.load()
   }
 
   private async load(): Promise<void> {
     try {
       let raw: string | null = null
-      const candidatePaths = [
-        this.file,
-        this.legacyFile,
-        join(app.getPath('appData'), 'libretube-desktop', 'viewflux-data.json'),
-        join(app.getPath('appData'), 'libretube-desktop', 'libretube-data.json')
-      ]
+      const candidatePaths = [this.file, this.legacyFile, ...this.legacyCandidates]
       for (const p of candidatePaths) {
         try {
           raw = await fs.readFile(p, 'utf8')
@@ -167,26 +185,59 @@ export class Store {
 
   /** Validates and applies a parsed file, trimming to the configured limits. */
   private adopt(parsed: Partial<AppData>): void {
+    const history = Array.isArray(parsed.history)
+      ? parsed.history
+          .filter((h): h is HistoryEntry => Boolean(h && typeof h.videoId === 'string' && h.videoId))
+          .map((h) => ({
+            ...h,
+            position: typeof h.position === 'number' && Number.isFinite(h.position) && h.position >= 0 ? h.position : 0,
+            duration: typeof h.duration === 'number' && Number.isFinite(h.duration) && h.duration >= 0 ? h.duration : 0
+          }))
+      : []
+
+    const playlists = Array.isArray(parsed.playlists)
+      ? parsed.playlists
+          .filter((p): p is Playlist => Boolean(p && typeof p.id === 'string' && p.id && Array.isArray(p.videos)))
+          .map((p) => ({
+            ...p,
+            name: typeof p.name === 'string' && p.name.trim() ? p.name : 'Untitled playlist',
+            videos: p.videos.filter((v): v is PlaylistVideo => Boolean(v && typeof v.videoId === 'string' && v.videoId))
+          }))
+      : []
+
+    const searchHistory = Array.isArray(parsed.searchHistory)
+      ? parsed.searchHistory.filter(
+          (s): s is SearchHistoryEntry => Boolean(s && typeof s.query === 'string' && s.query.trim())
+        )
+      : []
+
+    const channelFolders = Array.isArray(parsed.channelFolders)
+      ? parsed.channelFolders.filter(
+          (f): f is ChannelFolder => Boolean(f && typeof f.id === 'string' && f.id && typeof f.name === 'string')
+        )
+      : []
+
     this.data = {
-      history: Array.isArray(parsed.history) ? parsed.history : [],
-      playlists: Array.isArray(parsed.playlists) ? parsed.playlists : [],
-      searchHistory: Array.isArray(parsed.searchHistory) ? parsed.searchHistory : [],
+      history,
+      playlists,
+      searchHistory,
       settings: withSettingDefaults(parsed.settings),
       savedChannels: Array.isArray(parsed.savedChannels)
         ? parsed.savedChannels
             .filter((c: any) => c && (c.channelId || c.id))
             .map((c: any) => ({
-              channelId: c.channelId || c.id,
-              title: c.title || c.name || 'Untitled Channel',
-              handle: c.handle ?? null,
-              avatar: c.avatar ?? null,
-              savedAt: typeof c.savedAt === 'number' ? c.savedAt : Date.now(),
-              folderId: c.folderId ?? null,
-              labels: Array.isArray(c.labels) ? c.labels : [],
+              channelId: String(c.channelId || c.id),
+              title: typeof (c.title || c.name) === 'string' && (c.title || c.name).trim() ? (c.title || c.name) : 'Untitled Channel',
+              handle: typeof c.handle === 'string' ? c.handle : null,
+              avatar: typeof c.avatar === 'string' ? c.avatar : null,
+              savedAt: typeof c.savedAt === 'number' && Number.isFinite(c.savedAt) ? c.savedAt : Date.now(),
+              folderId: typeof c.folderId === 'string' ? c.folderId : null,
+              labels: Array.isArray(c.labels) ? c.labels.filter((l: unknown): l is string => typeof l === 'string') : [],
               isFavorite: Boolean(c.isFavorite)
             }))
         : [],
-      channelFolders: Array.isArray(parsed.channelFolders) ? parsed.channelFolders : []
+      channelFolders,
+      windowMaximized: Boolean(parsed.windowMaximized)
     }
     this.trimToLimits()
     this.rebuildHistoryIndex()
@@ -194,7 +245,7 @@ export class Store {
 
   async ready(): Promise<void> {
     await this.loadPromise
-    await fs.mkdir(join(app.getPath('userData')), { recursive: true }).catch(() => undefined)
+    await fs.mkdir(this.userDataDir, { recursive: true }).catch(() => undefined)
   }
 
   private scheduleSave(structural = true): void {
@@ -339,6 +390,7 @@ export class Store {
 
   updateHistoryPosition(videoId: string, position: number): void {
     if (!this.data.settings.saveWatchHistory) return
+    if (!videoId || !Number.isFinite(position) || position < 0) return
     const entry = this.historyMap.get(videoId)
     if (!entry) return
     // Skip if position hasn't changed noticeably (>0.5s) unless reset to 0
@@ -440,14 +492,53 @@ export class Store {
     return structuredClone(playlist)
   }
 
+  createPlaylistWithVideos(name: string, videos: PlaylistVideo[]): Playlist {
+    const seen = new Set<string>()
+    const normalizedVideos: PlaylistVideo[] = []
+    for (const video of videos) {
+      if (!video?.videoId || seen.has(video.videoId)) continue
+      seen.add(video.videoId)
+      normalizedVideos.push(this.enrichPlaylistVideo(video))
+    }
+    const playlist: Playlist = {
+      id: randomUUID(),
+      name: name.trim() || 'Untitled playlist',
+      createdAt: Date.now(),
+      videos: normalizedVideos,
+      kind: 'local'
+    }
+    this.data.playlists.unshift(playlist)
+    this.scheduleSave()
+    return structuredClone(playlist)
+  }
+
   private findPlaylist(id: string): Playlist | undefined {
     return this.data.playlists.find((p) => p.id === id)
+  }
+
+  private enrichPlaylistVideo(video: PlaylistVideo): PlaylistVideo {
+    const fullVideo = { ...video }
+    if (fullVideo.viewCount == null || !fullVideo.published) {
+      const historyEntry = this.historyMap.get(video.videoId)
+      if (historyEntry) {
+        fullVideo.viewCount = fullVideo.viewCount ?? historyEntry.viewCount ?? null
+        fullVideo.published = fullVideo.published ?? historyEntry.published ?? null
+        fullVideo.publishTimestamp = fullVideo.publishTimestamp ?? historyEntry.publishTimestamp ?? null
+        fullVideo.isPremiere = fullVideo.isPremiere ?? historyEntry.isPremiere ?? false
+        fullVideo.isLive = fullVideo.isLive ?? historyEntry.isLive ?? false
+        fullVideo.authorAvatar = fullVideo.authorAvatar ?? historyEntry.authorAvatar ?? null
+        fullVideo.authorId = fullVideo.authorId ?? historyEntry.authorId ?? null
+      }
+    }
+    return fullVideo
   }
 
   renamePlaylist(id: string, name: string): void {
     const playlist = this.findPlaylist(id)
     if (!playlist) return
-    playlist.name = name.trim() || playlist.name
+    const nextName = name.trim()
+    if (!nextName || nextName === playlist.name) return
+    playlist.name = nextName
     this.scheduleSave()
   }
 
@@ -462,19 +553,7 @@ export class Store {
   addToPlaylist(id: string, video: PlaylistVideo): Playlist | undefined {
     const playlist = this.findPlaylist(id)
     if (!playlist) return undefined
-    const fullVideo = { ...video }
-    if (fullVideo.viewCount == null || !fullVideo.published) {
-      const historyEntry = this.historyMap.get(video.videoId)
-      if (historyEntry) {
-        fullVideo.viewCount = fullVideo.viewCount ?? historyEntry.viewCount ?? null
-        fullVideo.published = fullVideo.published ?? historyEntry.published ?? null
-        fullVideo.publishTimestamp = fullVideo.publishTimestamp ?? historyEntry.publishTimestamp ?? null
-        fullVideo.isPremiere = fullVideo.isPremiere ?? historyEntry.isPremiere ?? false
-        fullVideo.isLive = fullVideo.isLive ?? historyEntry.isLive ?? false
-        fullVideo.authorAvatar = fullVideo.authorAvatar ?? historyEntry.authorAvatar ?? null
-        fullVideo.authorId = fullVideo.authorId ?? historyEntry.authorId ?? null
-      }
-    }
+    const fullVideo = this.enrichPlaylistVideo(video)
     const existing = playlist.videos.findIndex((v) => v.videoId === video.videoId)
     if (existing !== -1) playlist.videos.splice(existing, 1)
     playlist.videos.unshift(fullVideo)
@@ -486,15 +565,23 @@ export class Store {
     const playlist = this.findPlaylist(id)
     if (!playlist) return undefined
     const idx = playlist.videos.findIndex((v) => v.videoId === videoId)
-    if (idx !== -1) playlist.videos.splice(idx, 1)
-    this.scheduleSave()
+    if (idx !== -1) {
+      playlist.videos.splice(idx, 1)
+      this.scheduleSave()
+    }
     return structuredClone(playlist)
   }
 
   movePlaylistItem(id: string, from: number, to: number): Playlist | undefined {
     const playlist = this.findPlaylist(id)
     if (!playlist) return undefined
-    if (from < 0 || from >= playlist.videos.length || to < 0 || to >= playlist.videos.length) {
+    if (
+      from === to ||
+      from < 0 ||
+      from >= playlist.videos.length ||
+      to < 0 ||
+      to >= playlist.videos.length
+    ) {
       return structuredClone(playlist)
     }
     const [item] = playlist.videos.splice(from, 1)

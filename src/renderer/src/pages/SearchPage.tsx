@@ -11,10 +11,11 @@ import { ViewModeToggle } from '../components/ViewModeToggle'
 import { useViewMode } from '../lib/useViewMode'
 import { navigate, searchRoute } from '../lib/router'
 import { resolveYouTubeUrl } from '../lib/youtubeUrl'
-import { useApp } from '../state/AppContext'
+import { useFeedback, useHistory, usePlaylists, useSearchHistory, useSettings } from '../state/AppContext'
 import { formatCount, formatRelative, formatVideoPublished, safeText } from '../lib/format'
 import { scrollPageToTop } from '../lib/scroll'
 import { enrichVideoWithHistory } from '../lib/enrich'
+import { usePresence, usePresenceValue } from '../lib/usePresence'
 import type { SearchFilter, SearchItem, VideoSummary } from '../../../shared/types'
 
 const FILTERS: { id: SearchFilter; label: string; icon: 'search' | 'play' | 'person' | 'playlist' | 'album' | 'music_note' }[] = [
@@ -33,18 +34,11 @@ export function SearchPage({
   query: string
   filter: SearchFilter
 }): React.JSX.Element {
-  const {
-    settings,
-    searchHistory,
-    recordSearch,
-    removeSearch,
-    clearSearchHistory,
-    confirm,
-    isYoutubePlaylistSaved,
-    saveYoutubePlaylistSummary,
-    removeYoutubePlaylist,
-    historyMap
-  } = useApp()
+  const { settings } = useSettings()
+  const { searchHistory, recordSearch, removeSearch, clearSearchHistory } = useSearchHistory()
+  const { isYoutubePlaylistSaved, saveYoutubePlaylistSummary, removeYoutubePlaylist } = usePlaylists()
+  const { historyMap } = useHistory()
+  const { confirm } = useFeedback()
   const [viewMode, setViewMode] = useViewMode('search')
   const [input, setInput] = useState(query)
   const [suggestions, setSuggestions] = useState<string[]>([])
@@ -62,6 +56,11 @@ export function SearchPage({
   const requestRef = useRef(0)
   const suggRequestRef = useRef(0)
   const suggTimer = useRef<number | null>(null)
+  const activeSuggestions = showSuggestions && suggestions.length > 0 ? suggestions : null
+  const suggestionsPresence = usePresenceValue(activeSuggestions, 160)
+  const displayedSuggestions = suggestionsPresence.value
+  const clearPresence = usePresence(Boolean(input), 140)
+  const filterRowPresence = usePresence(Boolean(query), 170)
 
   // Close suggestions when clicking anywhere outside the search field
   useEffect(() => {
@@ -72,17 +71,9 @@ export function SearchPage({
       if (searchBarFieldRef.current?.contains(target)) return
       setShowSuggestions(false)
     }
-    const onPointerUp = (): void => {
-      // Seamlessly restore focus to the search input after clicking/dragging the scrollbar
-      if (document.activeElement !== inputRef.current) {
-        inputRef.current?.focus({ preventScroll: true })
-      }
-    }
     window.addEventListener('pointerdown', onPointerDown, true)
-    window.addEventListener('pointerup', onPointerUp, true)
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true)
-      window.removeEventListener('pointerup', onPointerUp, true)
     }
   }, [showSuggestions])
 
@@ -431,10 +422,12 @@ export function SearchPage({
                 }
               }}
             />
-            {input && (
+            {clearPresence.mounted && (
               <button
                 type="button"
                 className="icon-btn icon-btn--sm search-bar__clear"
+                data-state={clearPresence.state}
+                onAnimationEnd={clearPresence.onAnimationEnd}
                 aria-label="Clear"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
@@ -446,12 +439,14 @@ export function SearchPage({
                 <Icon name="close" size={18} />
               </button>
             )}
-            {showSuggestions && suggestions.length > 0 && (
+            {suggestionsPresence.mounted && displayedSuggestions && displayedSuggestions.length > 0 && (
               <div
                 className="suggestions"
                 id="search-suggestions"
                 role="listbox"
+                data-state={suggestionsPresence.state}
                 aria-label="Search suggestions"
+                onAnimationEnd={suggestionsPresence.onAnimationEnd}
                 onMouseDown={(e) => {
                   // Prevent the search input from losing focus when clicking or dragging the scrollbar
                   e.preventDefault()
@@ -463,7 +458,7 @@ export function SearchPage({
                     e.preventDefault()
                   }}
                 >
-                  {suggestions.map((s, index) => (
+                  {displayedSuggestions.map((s, index) => (
                     <button
                       type="button"
                       key={s}
@@ -490,8 +485,12 @@ export function SearchPage({
           </button>
         </form>
 
-        {query && (
-          <div className="search-header__filter-row">
+        {filterRowPresence.mounted && (
+          <div
+            className="search-header__filter-row"
+            data-state={filterRowPresence.state}
+            onAnimationEnd={filterRowPresence.onAnimationEnd}
+          >
             <div className="filter-chips" role="tablist" aria-label="Search filters">
               {FILTERS.map((f) => (
                 <button

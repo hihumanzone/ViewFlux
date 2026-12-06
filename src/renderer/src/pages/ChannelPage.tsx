@@ -12,9 +12,11 @@ import { ViewModeToggle } from '../components/ViewModeToggle'
 import { useViewMode } from '../lib/useViewMode'
 import { formatCount, formatVideoPublished } from '../lib/format'
 import { enrichVideoWithHistory } from '../lib/enrich'
-import { useApp } from '../state/AppContext'
+import { useHistory, useSavedChannels } from '../state/AppContext'
 import { useCopyLink, useOpenExternal, channelUrl } from '../lib/copyLink'
 import { useAsync } from '../lib/useAsync'
+import { useBrokenImage } from '../lib/useBrokenImage'
+import { usePresence } from '../lib/usePresence'
 import { navigate } from '../lib/router'
 import type {
   AboutInfo,
@@ -38,15 +40,17 @@ interface VideosState {
   items: VideoSummary[]
   continuation: string | null
   loading: boolean
+  fetched: boolean
 }
 
 interface PlaylistState {
   items: PlaylistSummary[]
   continuation: string | null
   loading: boolean
+  fetched: boolean
 }
 
-const EMPTY_LIST: PlaylistState = { items: [], continuation: null, loading: false }
+const EMPTY_LIST: PlaylistState = { items: [], continuation: null, loading: false, fetched: false }
 
 export function ChannelPage({
   channelId,
@@ -55,8 +59,10 @@ export function ChannelPage({
   channelId: string
   initialTab: string | null
 }): React.JSX.Element {
-  const { savedChannels, toggleFavoriteChannel, historyMap } = useApp()
+  const { savedChannels, toggleFavoriteChannel } = useSavedChannels()
+  const { historyMap } = useHistory()
   const [bookmarkModalOpen, setBookmarkModalOpen] = useState(false)
+  const bookmarkPresence = usePresence(bookmarkModalOpen, 200)
   const [optionsAnchor, setOptionsAnchor] = useState<HTMLElement | null>(null)
   const copyLink = useCopyLink()
   const openExternal = useOpenExternal()
@@ -109,20 +115,24 @@ export function ChannelPage({
   const [sortAnchor, setSortAnchor] = useState<HTMLElement | null>(null)
   const [avatarFailed, setAvatarFailed] = useState(false)
   const [avatarAttempt, setAvatarAttempt] = useState(0)
-  // A missing banner URL is handled by the fallback div, but a present-yet-
-  // broken URL (deleted image, 403) would render as a corrupted-image icon —
-  // swap to the gradient fallback instead.
-  const [bannerFailed, setBannerFailed] = useState(false)
+  const { broken: bannerFailed, onError: onBannerError } = useBrokenImage(info?.banner)
+
+  useEffect(() => {
+    setAvatarFailed(false)
+    setAvatarAttempt(0)
+  }, [info?.avatar])
 
   const [videos, setVideos] = useState<VideosState>({
     items: [],
     continuation: null,
-    loading: false
+    loading: false,
+    fetched: false
   })
   const [liveStreams, setLiveStreams] = useState<VideosState>({
     items: [],
     continuation: null,
-    loading: false
+    loading: false,
+    fetched: false
   })
   // Paginated, so it keeps its own continuation rather than going through
   // useAsync — the hook models "fetch once per input", this is "fetch then
@@ -133,6 +143,17 @@ export function ChannelPage({
   const sentinelRef = useRef<HTMLDivElement>(null)
   const videoReqRef = useRef(0)
   const liveReqRef = useRef(0)
+  const playlistsReqRef = useRef(0)
+  const releasesReqRef = useRef(0)
+
+  useEffect(() => {
+    liveReqRef.current += 1
+    playlistsReqRef.current += 1
+    releasesReqRef.current += 1
+    setLiveStreams({ items: [], continuation: null, loading: false, fetched: false })
+    setPlaylists(EMPTY_LIST)
+    setReleases(EMPTY_LIST)
+  }, [channelId])
 
   // ---- Videos (per sort) -------------------------------------------------------
   useEffect(() => {
@@ -147,33 +168,42 @@ export function ChannelPage({
         setVideos({
           items: page.items,
           continuation: page.continuation,
-          loading: false
+          loading: false,
+          fetched: true
         })
       })
       .catch(() => {
         if (videoReqRef.current === id)
-          setVideos({ items: [], continuation: null, loading: false })
+          setVideos({ items: [], continuation: null, loading: false, fetched: true })
       })
   }, [channelId, sort, tab])
 
   const loadMoreVideos = useCallback(async () => {
     if (!videos.continuation || videos.loading) return
+    const id = videoReqRef.current
     setVideos((prev) => ({ ...prev, loading: true }))
     try {
       const page = await window.api.channelVideosMore(videos.continuation as string)
-      setVideos((prev) => ({
-        items: [...prev.items, ...page.items],
-        continuation: page.continuation,
-        loading: false
-      }))
+      if (videoReqRef.current !== id) return
+      setVideos((prev) => {
+        const seen = new Set(prev.items.map((v) => v.videoId))
+        return {
+          items: [...prev.items, ...page.items.filter((v) => !seen.has(v.videoId))],
+          continuation: page.continuation,
+          loading: false,
+          fetched: true
+        }
+      })
     } catch {
-      setVideos((prev) => ({ ...prev, continuation: null, loading: false }))
+      if (videoReqRef.current === id) {
+        setVideos((prev) => ({ ...prev, continuation: null, loading: false }))
+      }
     }
   }, [videos.continuation, videos.loading])
 
   // ---- Past live streams (lazy, cached) ----------------------------------------
   useEffect(() => {
-    if (tab !== 'live' || liveStreams.items.length > 0 || liveStreams.loading) return
+    if (tab !== 'live' || liveStreams.fetched || liveStreams.loading) return
     const id = ++liveReqRef.current
     setLiveStreams((prev) => ({ ...prev, loading: true }))
     void window.api
@@ -183,69 +213,108 @@ export function ChannelPage({
         setLiveStreams({
           items: page.items,
           continuation: page.continuation,
-          loading: false
+          loading: false,
+          fetched: true
         })
       })
       .catch(() => {
         if (liveReqRef.current === id)
-          setLiveStreams({ items: [], continuation: null, loading: false })
+          setLiveStreams({ items: [], continuation: null, loading: false, fetched: true })
       })
-  }, [tab, channelId, liveStreams.items.length, liveStreams.loading])
+  }, [tab, channelId, liveStreams.fetched, liveStreams.loading])
 
   const loadMoreLiveStreams = useCallback(async () => {
     if (!liveStreams.continuation || liveStreams.loading) return
+    const id = liveReqRef.current
     setLiveStreams((prev) => ({ ...prev, loading: true }))
     try {
       const page = await window.api.channelLiveStreamsMore(liveStreams.continuation as string)
-      setLiveStreams((prev) => ({
-        items: [...prev.items, ...page.items],
-        continuation: page.continuation,
-        loading: false
-      }))
+      if (liveReqRef.current !== id) return
+      setLiveStreams((prev) => {
+        const seen = new Set(prev.items.map((v) => v.videoId))
+        return {
+          items: [...prev.items, ...page.items.filter((v) => !seen.has(v.videoId))],
+          continuation: page.continuation,
+          loading: false,
+          fetched: true
+        }
+      })
     } catch {
-      setLiveStreams((prev) => ({ ...prev, continuation: null, loading: false }))
+      if (liveReqRef.current === id) {
+        setLiveStreams((prev) => ({ ...prev, continuation: null, loading: false }))
+      }
     }
   }, [liveStreams.continuation, liveStreams.loading])
 
   // ---- Playlists / releases (lazy, cached) --------------------------------------
   useEffect(() => {
-    if (tab !== 'playlists' || playlists.items.length > 0 || playlists.loading) return
+    if (tab !== 'playlists' || playlists.fetched || playlists.loading) return
+    const id = ++playlistsReqRef.current
     setPlaylists((prev) => ({ ...prev, loading: true }))
     void window.api
       .getChannelPlaylists(channelId)
-      .then((page) =>
-        setPlaylists({ items: page.items, continuation: page.continuation, loading: false })
-      )
-      .catch(() => setPlaylists(EMPTY_LIST))
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, channelId])
+      .then((page) => {
+        if (playlistsReqRef.current === id) {
+          setPlaylists({
+            items: page.items,
+            continuation: page.continuation,
+            loading: false,
+            fetched: true
+          })
+        }
+      })
+      .catch(() => {
+        if (playlistsReqRef.current === id) {
+          setPlaylists({ items: [], continuation: null, loading: false, fetched: true })
+        }
+      })
+  }, [tab, channelId, playlists.fetched, playlists.loading])
 
   // Music channels list their albums on a "Releases" tab; only music channels
   // get the tab in the first place, so an empty response is a normal outcome.
   useEffect(() => {
-    if (tab !== 'releases' || releases.items.length > 0 || releases.loading) return
+    if (tab !== 'releases' || releases.fetched || releases.loading) return
+    const id = ++releasesReqRef.current
     setReleases((prev) => ({ ...prev, loading: true }))
     void window.api
       .getChannelReleases(channelId)
-      .then((page) =>
-        setReleases({ items: page.items, continuation: page.continuation, loading: false })
-      )
-      .catch(() => setReleases(EMPTY_LIST))
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, channelId])
+      .then((page) => {
+        if (releasesReqRef.current === id) {
+          setReleases({
+            items: page.items,
+            continuation: page.continuation,
+            loading: false,
+            fetched: true
+          })
+        }
+      })
+      .catch(() => {
+        if (releasesReqRef.current === id) {
+          setReleases({ items: [], continuation: null, loading: false, fetched: true })
+        }
+      })
+  }, [tab, channelId, releases.fetched, releases.loading])
 
   const loadMoreReleases = useCallback(async () => {
     if (!releases.continuation || releases.loading) return
+    const id = releasesReqRef.current
     setReleases((prev) => ({ ...prev, loading: true }))
     try {
       const page = await window.api.channelReleasesMore(releases.continuation as string)
-      setReleases((prev) => ({
-        items: [...prev.items, ...page.items],
-        continuation: page.continuation,
-        loading: false
-      }))
+      if (releasesReqRef.current !== id) return
+      setReleases((prev) => {
+        const seen = new Set(prev.items.map((p) => p.id))
+        return {
+          items: [...prev.items, ...page.items.filter((p) => !seen.has(p.id))],
+          continuation: page.continuation,
+          loading: false,
+          fetched: true
+        }
+      })
     } catch {
-      setReleases((prev) => ({ ...prev, continuation: null, loading: false }))
+      if (releasesReqRef.current === id) {
+        setReleases((prev) => ({ ...prev, continuation: null, loading: false }))
+      }
     }
   }, [releases.continuation, releases.loading])
 
@@ -304,7 +373,7 @@ export function ChannelPage({
             src={info.banner}
             alt=""
             referrerPolicy="no-referrer"
-            onError={() => setBannerFailed(true)}
+            onError={onBannerError}
           />
         ) : (
           <div className="channel__banner channel__banner--fallback" />
@@ -724,12 +793,13 @@ export function ChannelPage({
         </section>
       )}
 
-      {bookmarkModalOpen && info && (
+      {bookmarkPresence.mounted && info && (
         <BookmarkChannelDialog
           channelId={savedChannel?.channelId || canonicalId}
           title={info.name}
           handle={info.handle}
           avatar={info.avatar}
+          open={bookmarkModalOpen}
           onClose={() => setBookmarkModalOpen(false)}
         />
       )}

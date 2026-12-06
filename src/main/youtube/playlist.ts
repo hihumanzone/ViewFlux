@@ -170,18 +170,21 @@ export class PlaylistService {
     }
   }
 
-  async remotePlaylistMore(token: string): Promise<RemotePlaylist> {
-    const entry = this.tokens.get(token)
-    if (!entry) return this.emptyRemotePlaylist()
-    const next = (await entry.feed.getContinuation()) as Continuable
-    this.tokens.delete(token)
-    return {
-      ...this.emptyRemotePlaylist(),
-      items: feedVideos(next),
-      continuation: next.has_continuation
-        ? this.tokens.set({ kind: 'remote:playlist', feed: next })
-        : null
-    }
+  remotePlaylistMore(token: string): Promise<RemotePlaylist> {
+    return this.tokens.consumeOnce(
+      token,
+      async (entry) => {
+        const next = (await entry.feed.getContinuation()) as Continuable
+        return {
+          ...this.emptyRemotePlaylist(),
+          items: feedVideos(next),
+          continuation: next.has_continuation
+            ? this.tokens.set({ kind: 'remote:playlist', feed: next })
+            : null
+        }
+      },
+      () => this.emptyRemotePlaylist()
+    )
   }
 
   private emptyRemotePlaylist(): RemotePlaylist {

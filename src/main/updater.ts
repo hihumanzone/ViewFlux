@@ -25,8 +25,18 @@ function setStatus(patch: Partial<UpdaterStatus>): UpdaterStatus {
   return status
 }
 
+let inFlightGitHubCheck: Promise<UpdaterStatus> | null = null
+
 /** Check GitHub releases API as a fallback, with unthrottled web redirect fallback on 403 */
-async function checkGitHubApi(): Promise<UpdaterStatus> {
+function checkGitHubApi(): Promise<UpdaterStatus> {
+  if (inFlightGitHubCheck) return inFlightGitHubCheck
+  inFlightGitHubCheck = runCheckGitHubApi().finally(() => {
+    inFlightGitHubCheck = null
+  })
+  return inFlightGitHubCheck
+}
+
+async function runCheckGitHubApi(): Promise<UpdaterStatus> {
   try {
     let tag = ''
     let releaseNotes: string | undefined
@@ -36,7 +46,8 @@ async function checkGitHubApi(): Promise<UpdaterStatus> {
       const res = await fetch('https://api.github.com/repos/hihumanzone/ViewFlux/releases/latest', {
         headers: {
           'User-Agent': `ViewFlux/${app.getVersion()} (electron)`
-        }
+        },
+        signal: AbortSignal.timeout(8000)
       })
       if (res.ok) {
         const data = (await res.json()) as { tag_name?: string; body?: string; published_at?: string }
@@ -55,7 +66,8 @@ async function checkGitHubApi(): Promise<UpdaterStatus> {
       try {
         const redirectRes = await fetch('https://github.com/hihumanzone/ViewFlux/releases/latest', {
           method: 'HEAD',
-          redirect: 'manual'
+          redirect: 'manual',
+          signal: AbortSignal.timeout(8000)
         })
         const location = redirectRes.headers.get('location') || ''
         const match = location.match(/releases\/tag\/v?([0-9.]+)/)

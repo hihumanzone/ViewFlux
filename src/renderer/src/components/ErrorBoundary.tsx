@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
+import { navigate } from '../lib/router'
 import { Icon } from './Icons'
 
 interface Props {
@@ -69,8 +70,8 @@ export class ErrorBoundary extends Component<Props, State> {
             <button
               className="btn btn--tonal"
               onClick={() => {
-                window.location.hash = '#/search?q=&f=all'
-                window.location.reload()
+                navigate('#/search?q=&f=all')
+                this.setState({ error: null })
               }}
             >
               Go to search

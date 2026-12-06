@@ -1,4 +1,5 @@
 import { useCallback, useEffect } from 'react'
+import { hasOpenDismissableLayer } from '../../lib/keyboard'
 import {
   isActivatable,
   isSpaceKey,
@@ -71,77 +72,127 @@ export function usePlayerHotkeys({
 }: UsePlayerHotkeysProps) {
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent | KeyboardEvent) => {
-      if (/^[0-9]$/.test(event.key) && duration > 0) {
+      const noMods = !event.ctrlKey && !event.metaKey && !event.altKey
+
+      if (noMods && /^[0-9]$/.test(event.key) && duration > 0) {
         event.preventDefault()
         onSeekTo((Number(event.key) / 10) * duration)
         onRevealControls()
         return
       }
 
+      let handled = true
       switch (event.key) {
         case ' ':
         case 'Spacebar':
         case 'Space':
         case 'k':
         case 'K':
+          if (!noMods) {
+            handled = false
+            break
+          }
           event.preventDefault()
           onTogglePlay()
           break
         case 'j':
         case 'J':
+          if (!noMods) {
+            handled = false
+            break
+          }
           event.preventDefault()
           onSeekBy(-10)
           break
         case 'l':
         case 'L':
+          if (!noMods) {
+            handled = false
+            break
+          }
           if (event.shiftKey && onToggleLoop) {
             event.preventDefault()
             onToggleLoop()
-            onRevealControls()
             break
           }
           event.preventDefault()
           onSeekBy(10)
           break
         case 'ArrowLeft':
+          if (event.altKey) {
+            handled = false
+            break
+          }
           event.preventDefault()
           if ((event.ctrlKey || event.metaKey) && chapters.length > 0) {
             onPreviousChapter()
-          } else {
+          } else if (noMods) {
             onSeekBy(-5)
+          } else {
+            handled = false
           }
           break
         case 'ArrowRight':
+          if (event.altKey) {
+            handled = false
+            break
+          }
           event.preventDefault()
           if ((event.ctrlKey || event.metaKey) && chapters.length > 0) {
             onNextChapter()
-          } else {
+          } else if (noMods) {
             onSeekBy(5)
+          } else {
+            handled = false
           }
           break
         case '[':
+          if (!noMods) {
+            handled = false
+            break
+          }
           event.preventDefault()
           onPreviousChapter()
           break
         case ']':
+          if (!noMods) {
+            handled = false
+            break
+          }
           event.preventDefault()
           onNextChapter()
           break
         case 'ArrowUp':
+          if (!noMods) {
+            handled = false
+            break
+          }
           event.preventDefault()
           onChangeVolume(volume + 0.05)
           break
         case 'ArrowDown':
+          if (!noMods) {
+            handled = false
+            break
+          }
           event.preventDefault()
           onChangeVolume(volume - 0.05)
           break
         case 'm':
         case 'M':
+          if (!noMods) {
+            handled = false
+            break
+          }
           event.preventDefault()
           onToggleMute()
           break
         case 'f':
         case 'F':
+          if (!noMods) {
+            handled = false
+            break
+          }
           event.preventDefault()
           if (isMini) {
             onExpand?.()
@@ -156,77 +207,98 @@ export function usePlayerHotkeys({
           const selectedText = selection ? selection.toString() : ''
           const hasSelection = selectedText.trim().length > 0
 
-          if (isCtrlOrMeta) {
+          if (isCtrlOrMeta && !event.altKey) {
             if (hasSelection) {
-              // Context-sensitive Ctrl+C:
-              // If text is currently selected, Ctrl+C should copy that text and should not toggle captions.
               void navigator.clipboard.writeText(selectedText).catch(() => undefined)
               return
-            } else {
-              // If no text is selected, Ctrl+C should toggle captions as usual.
-              event.preventDefault()
-              onToggleCaptions()
-              break
             }
+            event.preventDefault()
+            onToggleCaptions()
+            break
           }
-
-          // Plain 'c' or 'C' without Ctrl toggles captions as usual
+          if (!noMods) {
+            handled = false
+            break
+          }
           event.preventDefault()
           onToggleCaptions()
           break
         }
         case 'd':
         case 'D':
-          if (!event.ctrlKey && !event.metaKey && !event.altKey && onToggleDebugConsole) {
+          if (noMods && onToggleDebugConsole) {
             event.preventDefault()
             onToggleDebugConsole()
-            break
+          } else {
+            handled = false
           }
           break
         case 'r':
         case 'R':
-          if (!event.ctrlKey && !event.metaKey && !event.altKey && onToggleLoop) {
+          if (noMods && onToggleLoop) {
             event.preventDefault()
             onToggleLoop()
-            onRevealControls()
-            break
+          } else {
+            handled = false
           }
           break
         case 'N':
-          if (event.shiftKey && onNextVideo) {
+          if (event.shiftKey && noMods && onNextVideo) {
             event.preventDefault()
             onNextVideo()
+          } else {
+            handled = false
           }
           break
         case 'P':
-          if (event.shiftKey && onPreviousVideo) {
+          if (event.shiftKey && noMods && onPreviousVideo) {
             event.preventDefault()
             onPreviousVideo()
+          } else {
+            handled = false
           }
           break
         case 'i':
         case 'I':
+          if (!noMods) {
+            handled = false
+            break
+          }
           event.preventDefault()
           onTogglePip()
           break
         case '<':
         case ',':
+          if (event.ctrlKey || event.metaKey || event.altKey) {
+            handled = false
+            break
+          }
           event.preventDefault()
           onStepSpeed(-1)
           break
         case '>':
         case '.':
+          if (event.ctrlKey || event.metaKey || event.altKey) {
+            handled = false
+            break
+          }
           event.preventDefault()
           onStepSpeed(1)
           break
         case 'Home':
+          if (!noMods) {
+            handled = false
+            break
+          }
           event.preventDefault()
           onSeekTo(0)
           break
         case 'End':
-          if (duration > 0) {
+          if (noMods && duration > 0) {
             event.preventDefault()
             onSeekTo(duration - 0.1)
+          } else {
+            handled = false
           }
           break
         case 'Escape':
@@ -246,12 +318,15 @@ export function usePlayerHotkeys({
           } else if (isMini) {
             event.preventDefault()
             onClose?.()
+          } else {
+            handled = false
           }
           break
         default:
+          handled = false
           break
       }
-      onRevealControls()
+      if (handled) onRevealControls()
     },
     [
       duration,
@@ -260,8 +335,11 @@ export function usePlayerHotkeys({
       menuOpen,
       hasError,
       fullscreen,
+      isMini,
       debugConsoleOpen,
       onToggleDebugConsole,
+      onExpand,
+      onClose,
       onDismissError,
       onTogglePlay,
       onSeekBy,
@@ -273,6 +351,7 @@ export function usePlayerHotkeys({
       onToggleFullscreen,
       onToggleCaptions,
       onTogglePip,
+      onToggleLoop,
       onStepSpeed,
       onCloseMenu,
       onRevealControls,
@@ -283,16 +362,20 @@ export function usePlayerHotkeys({
 
   useEffect(() => {
     const handleWindowKeyDown = (event: KeyboardEvent): void => {
+      if (document.querySelector('.modal-backdrop')) return
+      if (hasOpenDismissableLayer() && event.key !== 'Escape') return
+
       const active = document.activeElement
       if (active && isTypingTarget(active)) return
 
-      if (
-        isSpaceKey(event) &&
-        active !== null &&
-        isActivatable(active) &&
-        containerRef.current?.contains(active) === true
-      ) {
-        event.preventDefault()
+      // Only suppress Space default activation on non-player controls inside the player
+      // container; leave Page links/buttons untouched outside Watch view.
+      if (isSpaceKey(event) && active !== null && isActivatable(active)) {
+        if (containerRef.current?.contains(active)) {
+          event.preventDefault()
+        } else {
+          return
+        }
       }
       onKeyDown(event)
     }

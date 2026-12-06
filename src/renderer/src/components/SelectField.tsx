@@ -22,6 +22,7 @@ export interface SelectFieldProps<T> {
   title?: string
   align?: 'start' | 'end' | 'center'
   size?: 'sm' | 'md'
+  disabled?: boolean
   className?: string
 }
 
@@ -40,6 +41,7 @@ export function SelectField<T extends string | number>({
   title,
   align = 'end',
   size = 'md',
+  disabled = false,
   className
 }: SelectFieldProps<T>): React.JSX.Element {
   const anchorRef = useRef<HTMLButtonElement>(null)
@@ -63,6 +65,7 @@ export function SelectField<T extends string | number>({
         aria-label={ariaLabel}
         aria-haspopup="menu"
         aria-expanded={open}
+        disabled={disabled}
         onClick={() => setOpen((previous) => !previous)}
       >
         <span className="select__value">{current?.label ?? placeholder}</span>

@@ -3,13 +3,14 @@ import { Dialog } from './Dialog'
 import { Icon } from './Icons'
 import { SelectField } from './SelectField'
 import { useBrokenImage } from '../lib/useBrokenImage'
-import { useApp } from '../state/AppContext'
+import { useFeedback, useSavedChannels } from '../state/AppContext'
 
 interface BookmarkChannelDialogProps {
   channelId: string
   title: string
   handle?: string | null
   avatar?: string | null
+  open?: boolean
   onClose: () => void
 }
 
@@ -18,6 +19,7 @@ export function BookmarkChannelDialog({
   title,
   handle,
   avatar,
+  open = true,
   onClose
 }: BookmarkChannelDialogProps): React.JSX.Element {
   const {
@@ -25,9 +27,9 @@ export function BookmarkChannelDialog({
     channelFolders,
     saveChannel,
     removeSavedChannel,
-    createChannelFolder,
-    toast
-  } = useApp()
+    createChannelFolder
+  } = useSavedChannels()
+  const { toast } = useFeedback()
 
   const existing = savedChannels.find((c) => c.channelId === channelId)
   const { broken: avatarBroken, onError: onAvatarError } = useBrokenImage(avatar)
@@ -75,6 +77,8 @@ export function BookmarkChannelDialog({
 
       toast(existing ? `Updated bookmark for “${title}”` : `Bookmarked “${title}”`)
       onClose()
+    } catch {
+      toast('Could not save bookmark', { timeout: 5000 })
     } finally {
       setBusy(false)
     }
@@ -87,6 +91,8 @@ export function BookmarkChannelDialog({
       await removeSavedChannel(channelId)
       toast(`Removed “${title}” from bookmarks`)
       onClose()
+    } catch {
+      toast('Could not remove bookmark', { timeout: 5000 })
     } finally {
       setBusy(false)
     }
@@ -96,6 +102,7 @@ export function BookmarkChannelDialog({
     <Dialog
       className="modal--wide"
       title={existing ? 'Edit Bookmark' : 'Bookmark Channel'}
+      open={open}
       onClose={onClose}
     >
       <div className="dialog__header">

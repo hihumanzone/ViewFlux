@@ -4,34 +4,15 @@ import { Menu, MenuItem } from './Menu'
 import { ChannelLine } from './ChannelLine'
 import { BookmarkChannelDialog } from './BookmarkChannelDialog'
 import { OverflowButton } from './OverflowButton'
-import { useApp } from '../state/AppContext'
+import { useSavedChannels } from '../state/AppContext'
+import { safeText } from '../lib/format'
 import { navigate } from '../lib/router'
 import { channelUrl, playlistUrl, useCopyLink } from '../lib/copyLink'
 import { useChannelAvatar } from '../lib/useChannelAvatar'
 import { useBrokenImage } from '../lib/useBrokenImage'
 import { activationProps } from '../lib/keyboard'
+import { usePresence } from '../lib/usePresence'
 import type { ChannelSummary, PlaylistSummary } from '../../../shared/types'
-
-/** Safely stringifies any string, number, or InnerTube Text object to prevent React child crash. */
-function safeString(value: unknown): string {
-  if (value == null) return ''
-  if (typeof value === 'string') return value
-  if (typeof value === 'number') return String(value)
-  if (typeof value === 'object') {
-    const v = value as any
-    if (typeof v.text === 'string') return v.text
-    if (v.text && typeof v.text === 'object') return safeString(v.text)
-    if (Array.isArray(v.runs)) {
-      return v.runs.map((r: any) => (typeof r === 'object' ? r?.text ?? '' : String(r))).join('')
-    }
-    if (typeof v.simpleText === 'string') return v.simpleText
-    if (typeof v.toString === 'function') {
-      const s = v.toString()
-      if (typeof s === 'string' && s && s !== '[object Object]') return s
-    }
-  }
-  return ''
-}
 
 /** Compact channel card used in search results. */
 export const ChannelCard = memo(function ChannelCard({
@@ -41,19 +22,20 @@ export const ChannelCard = memo(function ChannelCard({
   channel: ChannelSummary
   viewMode?: 'grid' | 'list'
 }): React.JSX.Element {
-  const { isChannelSaved } = useApp()
+  const { isChannelSaved } = useSavedChannels()
   const avatar = useChannelAvatar(channel.id, channel.avatar)
   const { broken: avatarBroken, onError: onAvatarError } = useBrokenImage(avatar)
   const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null)
   const [bookmarkOpen, setBookmarkOpen] = useState(false)
+  const bookmarkPresence = usePresence(bookmarkOpen, 200)
   const copyLink = useCopyLink()
   const open = (): void => navigate(`#/channel/${channel.id}`)
 
-  const channelName = safeString(channel.name) || 'Channel'
-  const channelHandle = safeString(channel.handle)
-  const channelSubscribers = safeString(channel.subscribers)
-  const channelVideoCount = safeString(channel.videoCount)
-  const channelDescription = safeString(channel.description)
+  const channelName = safeText(channel.name) || 'Channel'
+  const channelHandle = safeText(channel.handle)
+  const channelSubscribers = safeText(channel.subscribers)
+  const channelVideoCount = safeText(channel.videoCount)
+  const channelDescription = safeText(channel.description)
 
   // The dialog doubles as the editor once the channel is bookmarked, so the
   // menu label has to track the same state the channel page does.
@@ -141,12 +123,13 @@ export const ChannelCard = memo(function ChannelCard({
           }}
         />
       </Menu>
-      {bookmarkOpen && (
+      {bookmarkPresence.mounted && (
         <BookmarkChannelDialog
           channelId={channel.id}
           title={channelName}
           handle={channelHandle || null}
           avatar={avatar}
+          open={bookmarkOpen}
           onClose={() => setBookmarkOpen(false)}
         />
       )}
@@ -176,10 +159,10 @@ export const PlaylistCard = memo(function PlaylistCard({
   const canRemove = Boolean(saved && onRemove)
   // A music release is still a YouTube playlist under the hood, so it reuses
   // this card and the existing playlist route — only its labels differ.
-  const title = safeString(playlist.title) || 'Playlist'
-  const author = safeString(playlist.author)
-  const year = safeString(playlist.year)
-  const rawCount = safeString(playlist.countText)
+  const title = safeText(playlist.title) || 'Playlist'
+  const author = safeText(playlist.author)
+  const year = safeText(playlist.year)
+  const rawCount = safeText(playlist.countText)
   const isDuplicateAlbumCount =
     playlist.isAlbum &&
     (!rawCount ||

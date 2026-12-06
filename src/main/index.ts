@@ -1,6 +1,7 @@
 import { app, BrowserWindow, ipcMain, shell, session, Menu } from 'electron'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { Store } from './store'
 import { YoutubeService } from './youtube'
 import { resetClient } from './youtube/client'
@@ -8,7 +9,7 @@ import { MediaProxy } from './proxy'
 import { fetchDislikes, fetchSponsorSegments } from './services'
 import { YOUTUBE_REQUEST_GLOBALS } from './http'
 import { initAutoUpdater } from './updater'
-import { setDebugLoggerWindow } from './debugLogger'
+import { emitPlayerDebugLog, setDebugLoggerWindow } from './debugLogger'
 import { poTokenService } from './youtube/pot'
 import type {
   ChannelSort,
@@ -28,10 +29,22 @@ if (!app.isPackaged) {
   app.setName('ViewFlux')
 }
 
-const store = new Store()
+const store = new Store({
+  userDataDir: app.getPath('userData'),
+  appDataDir: app.getPath('appData')
+})
 const youtube = new YoutubeService()
 const proxy = new MediaProxy({
-  getManifest: (videoId, force) => youtube.getManifest(videoId, force)
+  getManifest: (videoId, force) => youtube.getManifest(videoId, force),
+  getPoToken: (videoId) => poTokenService.getTokenForVideo(videoId),
+  invalidatePoToken: (videoId) => poTokenService.invalidateToken(videoId),
+  getVisitorData: () => poTokenService.getVisitorData(),
+  getCookies: async () => {
+    if (!session.defaultSession) return null
+    const cookies = await session.defaultSession.cookies.get({ domain: '.youtube.com' })
+    return cookies.length > 0 ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : null
+  },
+  onDebugLog: (entry) => emitPlayerDebugLog(entry)
 })
 
 let mainWindow: BrowserWindow | null = null
@@ -94,7 +107,7 @@ function createWindow(): void {
     minWidth: 960,
     minHeight: 600,
     show: false,
-    backgroundColor: '#0a0c10',
+    backgroundColor: '#090b10',
     autoHideMenuBar: !isMac,
     icon: getAppIcon(),
     ...(isMac
@@ -102,14 +115,18 @@ function createWindow(): void {
           titleBarStyle: 'hidden' as const,
           trafficLightPosition: { x: 16, y: 12 }
         }
-      : {
-          titleBarStyle: 'hidden' as const,
-          titleBarOverlay: {
-            color: '#101318',
-            symbolColor: '#f1f3f7',
-            height: 44
+      : process.platform === 'win32'
+        ? {
+            titleBarStyle: 'hidden' as const,
+            titleBarOverlay: {
+              color: 'rgba(0, 0, 0, 0)',
+              symbolColor: '#c0cad8',
+              height: 43
+            }
           }
-        }),
+        : {
+            titleBarStyle: 'hidden' as const
+          }),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: true,
@@ -121,20 +138,30 @@ function createWindow(): void {
   setDebugLoggerWindow(mainWindow)
 
   mainWindow.on('maximize', () => {
+    store.setWindowMaximized(true)
     mainWindow?.webContents.send('window:maximized-change', true)
   })
 
   mainWindow.on('unmaximize', () => {
+    store.setWindowMaximized(false)
     mainWindow?.webContents.send('window:maximized-change', false)
   })
 
-  mainWindow.on('ready-to-show', () => mainWindow?.show())
+  mainWindow.on('ready-to-show', () => {
+    if (store.getWindowMaximized()) {
+      mainWindow?.maximize()
+    }
+    mainWindow?.show()
+  })
 
   // If ready-to-show never fires (e.g. renderer fails first paint after a
   // bad cache), the window would stay hidden forever and the app looks like
   // "it doesn't open". Force-show on successful load as a fallback.
   mainWindow.webContents.on('did-finish-load', () => {
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      if (store.getWindowMaximized()) {
+        mainWindow.maximize()
+      }
       mainWindow.show()
     }
   })
@@ -153,6 +180,17 @@ function createWindow(): void {
       void shell.openExternal(url)
     }
     return { action: 'deny' }
+  })
+
+  const rendererRootUrl = pathToFileURL(join(__dirname, '../renderer')).href
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const devServerUrl = process.env['ELECTRON_RENDERER_URL']
+    if (devServerUrl && url.startsWith(devServerUrl)) return
+    if (url.startsWith(rendererRootUrl)) return
+    event.preventDefault()
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      void shell.openExternal(url)
+    }
   })
 
   let lastConsoleMsg = ''
@@ -250,14 +288,22 @@ function registerIpc(): void {
 
   ipcMain.handle('settings:get', () => store.getSettings())
   ipcMain.handle('settings:save', (_e, settings: Settings) => {
+    const prev = store.getSettings()
     const saved = store.saveSettings(settings)
-    poTokenService.setOptions({
-      mode: saved.poTokenMode,
-      externalUrl: saved.externalPoTokenUrl,
-      manualToken: saved.manualPoToken,
-      manualVisitorData: saved.manualVisitorData
-    })
-    void resetClient()
+    const poTokenChanged =
+      prev.poTokenMode !== saved.poTokenMode ||
+      prev.externalPoTokenUrl !== saved.externalPoTokenUrl ||
+      prev.manualPoToken !== saved.manualPoToken ||
+      prev.manualVisitorData !== saved.manualVisitorData
+    if (poTokenChanged) {
+      poTokenService.setOptions({
+        mode: saved.poTokenMode,
+        externalUrl: saved.externalPoTokenUrl,
+        manualToken: saved.manualPoToken,
+        manualVisitorData: saved.manualVisitorData
+      })
+      void resetClient()
+    }
     return saved
   })
 
@@ -266,10 +312,14 @@ function registerIpc(): void {
   ipcMain.handle('pot:test', (_e, videoId?: string) => poTokenService.testMint(videoId))
 
   ipcMain.handle('history:get', () => store.getHistory())
-  ipcMain.handle('history:add', (_e, entry: HistoryEntry) => store.addHistory(entry))
-  ipcMain.handle('history:position', (_e, videoId: string, position: number) =>
+  ipcMain.handle('history:add', (_e, entry: HistoryEntry) => {
+    if (!entry || typeof entry.videoId !== 'string' || !entry.videoId) return
+    store.addHistory(entry)
+  })
+  ipcMain.handle('history:position', (_e, videoId: string, position: number) => {
+    if (typeof videoId !== 'string' || !videoId || typeof position !== 'number') return
     store.updateHistoryPosition(videoId, position)
-  )
+  })
   ipcMain.handle('history:remove', (_e, videoId: string) => store.removeHistory(videoId))
   ipcMain.handle('history:clear', () => store.clearHistory())
 
@@ -282,7 +332,10 @@ function registerIpc(): void {
 
   ipcMain.handle('playlists:get', () => store.getPlaylists())
   ipcMain.handle('playlists:create', (_e, name: string, source?: PlaylistSource) =>
-    store.createPlaylist(name, source)
+    store.createPlaylist(typeof name === 'string' ? name : '', source)
+  )
+  ipcMain.handle('playlists:create-with-videos', (_e, name: string, videos: PlaylistVideo[]) =>
+    store.createPlaylistWithVideos(typeof name === 'string' ? name : '', Array.isArray(videos) ? videos : [])
   )
   ipcMain.handle('playlists:rename', (_e, id: string, name: string) =>
     store.renamePlaylist(id, name)

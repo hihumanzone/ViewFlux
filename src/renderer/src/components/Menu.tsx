@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { Icon, type IconName } from './Icons'
 import { Spinner } from './EmptyState'
 import { popDismissableLayer, pushDismissableLayer } from '../lib/keyboard'
+import { usePresence } from '../lib/usePresence'
 
 /** Distance between the anchor and the panel, and the minimum gap to the window edges. */
 const GAP = 8
@@ -116,13 +117,21 @@ export function Menu({
   children
 }: MenuProps): React.JSX.Element | null {
   const panelRef = useRef<HTMLDivElement>(null)
+  const lastAnchorRef = useRef<HTMLElement | null>(null)
+  const lastPortalTargetRef = useRef<HTMLElement | null>(null)
   const [placement, setPlacement] = useState<Placement | null>(null)
+  const presence = usePresence(open, 170)
+
+  if (open && anchor) {
+    lastAnchorRef.current = anchor
+  }
+  const effectiveAnchor = open ? anchor : (lastAnchorRef.current ?? anchor)
 
   const place = useCallback((): void => {
     const panel = panelRef.current
-    if (!panel || !anchor) return
+    if (!panel || !effectiveAnchor) return
 
-    const rect = getAnchorRect(anchor)
+    const rect = getAnchorRect(effectiveAnchor)
     const width = panel.offsetWidth
     const spaceBelow = window.innerHeight - rect.bottom - gap - MARGIN
     const spaceAbove = rect.top - gap - MARGIN
@@ -168,24 +177,24 @@ export function Menu({
         ? prev
         : { top, bottom, left, maxHeight }
     )
-  }, [anchor, align, gap, prefer])
+  }, [effectiveAnchor, align, gap, prefer])
 
-  // Position on open, then only re-position when the panel's own size changes
-  // (async content) or the window resizes. Deliberately NOT on every parent
-  // render: components like the player re-render several times a second, and
-  // re-measuring there made open panels visibly tremble.
+  // Position on open, keep placement pinned while closing, and clear only once unmounted.
   useLayoutEffect(() => {
-    if (!open) {
+    if (!presence.mounted) {
+      lastAnchorRef.current = null
+      lastPortalTargetRef.current = null
       setPlacement(null)
       return
     }
+    if (!open) return
     place()
     const panel = panelRef.current
     if (!panel || typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(() => place())
     observer.observe(panel)
     return () => observer.disconnect()
-  }, [open, place])
+  }, [open, presence.mounted, place])
 
   // The anchor never moves for most menus, but a window resize, a fullscreen change or a scroll
   // of any container shifts every viewport-relative rect, so follow those.
@@ -237,7 +246,7 @@ export function Menu({
     }
   }, [open, anchor, onClose])
 
-  if (!open) return null
+  if (!presence.mounted) return null
 
   const onPanelKeyDown = (event: React.KeyboardEvent): void => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
@@ -254,11 +263,19 @@ export function Menu({
     items[next]?.focus()
   }
 
-  const portalTarget =
-    (anchor?.closest(':fullscreen') as HTMLElement | null) ??
-    (anchor?.closest('.player--fullscreen') as HTMLElement | null) ??
+  const resolvedTarget =
+    (effectiveAnchor?.closest(':fullscreen') as HTMLElement | null) ??
+    (effectiveAnchor?.closest('.player--fullscreen') as HTMLElement | null) ??
     (typeof document !== 'undefined' ? (document.fullscreenElement as HTMLElement | null) : null) ??
     (typeof document !== 'undefined' ? document.body : null)
+  if (open && resolvedTarget) {
+    lastPortalTargetRef.current = resolvedTarget
+  }
+  const portalTarget = open
+    ? resolvedTarget
+    : (lastPortalTargetRef.current && lastPortalTargetRef.current.isConnected
+        ? lastPortalTargetRef.current
+        : resolvedTarget)
 
   if (!portalTarget) return null
 
@@ -268,6 +285,10 @@ export function Menu({
         ref={panelRef}
         className={['menu', 'popover', className].filter(Boolean).join(' ')}
         role="menu"
+        data-state={presence.state}
+        data-side={placement?.bottom != null ? 'top' : 'bottom'}
+        aria-hidden={!open || undefined}
+        onAnimationEnd={presence.onAnimationEnd}
         onPointerDown={(event) => event.stopPropagation()}
         onKeyDown={onPanelKeyDown}
         style={

@@ -1,7 +1,14 @@
 import type { Innertube } from 'youtubei.js'
 import type { CaptionTrack, Chapter, TranslationLanguage, VideoDetails } from '../../shared/types'
 import { CLIENT, getClient } from './client'
-import { extractVideoChapters, normalizeThumbs, pickThumbnail, text } from './parsers'
+import {
+  detectStreamFlags,
+  extractVideoChapters,
+  normalizeThumbs,
+  parsePublishedTimestamp,
+  pickThumbnail,
+  text
+} from './parsers'
 import { pruneMap } from './tokens'
 import { poTokenService } from './pot'
 import type { CachedInfo, TextLike, ThumbLike } from './types'
@@ -49,6 +56,18 @@ export class VideoService {
 
   clearInfoCache(videoId: string): void {
     this.infoCache.delete(videoId)
+  }
+
+  /**
+   * Returns a warm, playable `VISIONOS` VideoInfo cached by `getVideo` within TTL,
+   * allowing `ManifestService` to build the DASH MPD without a second `player` round-trip.
+   */
+  getCachedBasicInfo(videoId: string): Awaited<ReturnType<Innertube['getInfo']>> | null {
+    const cached = this.infoCache.get(videoId)
+    if (!cached || Date.now() - cached.fetchedAt >= INFO_TTL_MS) return null
+    const info = cached.info as Awaited<ReturnType<Innertube['getInfo']>> | undefined
+    if (!info || info.playability_status?.status !== 'OK' || !info.streaming_data) return null
+    return info
   }
 
   /**
@@ -130,31 +149,14 @@ export class VideoService {
 
     const publishDate = info.primary_info?.published ? text(info.primary_info.published) || null : null
     const relativeDate = info.primary_info?.relative_date ? text(info.primary_info.relative_date) || null : null
-    const isLive = Boolean(basic.is_live)
-    const isPremiere = Boolean(
-      (basic as any).is_premiere ||
-      /premiere/i.test(publishDate ?? '') ||
-      /premiere/i.test(relativeDate ?? '')
-    )
-    const isStreamed = Boolean(
-      !isLive && (
-        /streamed/i.test(publishDate ?? '') ||
-        /streamed/i.test(relativeDate ?? '') ||
-        Boolean((basic as any).start_timestamp)
-      )
-    )
-    let publishTimestamp: number | null = null
-    const rawStart = (basic as any).start_timestamp
-    if (rawStart) {
-      const p = Date.parse(rawStart)
-      if (!Number.isNaN(p)) publishTimestamp = p
-    } else if (publishDate) {
-      const m = publishDate.match(/([A-Za-z]+ \d{1,2}, \d{4}|\d{4}-\d{2}-\d{2})/)
-      if (m) {
-        const p = Date.parse(m[1])
-        if (!Number.isNaN(p)) publishTimestamp = p
-      }
-    }
+    const rawStart = (basic as { start_timestamp?: unknown }).start_timestamp
+    const { isLive, isPremiere, isStreamed } = detectStreamFlags({
+      isLive: Boolean(basic.is_live),
+      isPremiere: Boolean((basic as { is_premiere?: unknown }).is_premiere),
+      textCandidates: [publishDate, relativeDate],
+      hasStartTimestamp: Boolean(rawStart)
+    })
+    const publishTimestamp = parsePublishedTimestamp(publishDate, rawStart)
 
     return {
       videoId: basic.id ?? videoId,
@@ -189,9 +191,10 @@ export class VideoService {
    */
   async getProgressiveUrl(videoId: string): Promise<string | null> {
     try {
-      const yt = await getClient()
       const poToken = (await poTokenService.getTokenForVideo(videoId)) ?? undefined
-      const info = await yt.getBasicInfo(videoId, { client: CLIENT, po_token: poToken })
+      const info =
+        this.getCachedBasicInfo(videoId) ??
+        (await (await getClient()).getBasicInfo(videoId, { client: CLIENT, po_token: poToken }))
       if (info.playability_status?.status !== 'OK' || !info.streaming_data || !this.proxyBase) {
         return null
       }

@@ -9,6 +9,8 @@ import {
 } from 'react'
 import { Icon } from './Icons'
 import { Spinner } from './EmptyState'
+import { goBack } from '../lib/router'
+import { usePresence } from '../lib/usePresence'
 import { useMediaSession } from '../lib/mediaSession'
 import {
   useSleepTimer,
@@ -32,7 +34,8 @@ import type {
   MenuKind,
   OsdState,
   PlayerHandle,
-  PlayerProps
+  PlayerProps,
+  StreamStatsSnapshot
 } from './player/types'
 import type { SponsorSegment } from '../../../shared/types'
 import { DEFAULT_SUBTITLE_STYLE, subtitleCssVars } from '../../../shared/subtitles'
@@ -478,6 +481,7 @@ export const Player = forwardRef<PlayerHandle, PlayerProps>(function Player(
     (): PlayerHandle => ({
       seekTo: shaka.seekTo,
       seekBy: shaka.seekBy,
+      getCurrentTime: () => videoRef.current?.currentTime ?? 0,
       play: () => videoRef.current?.play().catch(() => undefined),
       pause: () => videoRef.current?.pause(),
       nextChapter: seekToNextChapter,
@@ -784,6 +788,11 @@ export const Player = forwardRef<PlayerHandle, PlayerProps>(function Player(
     closeMenu()
   }, [shaka.selectAudioTier, closeMenu])
 
+  const menuPresence = usePresence(menu !== null, 200)
+  const debugPresence = usePresence(showDebugConsole, 180)
+  const subtitleLoadingPresence = usePresence(shaka.captionsLoading && shaka.textVisible, 160)
+  const errorPresence = usePresence(shaka.status === 'error', 170)
+
   return (
     <div
       ref={containerRef}
@@ -818,16 +827,27 @@ export const Player = forwardRef<PlayerHandle, PlayerProps>(function Player(
       )}
 
       {/* Subtitle Loading Indicator */}
-      {shaka.captionsLoading && shaka.textVisible && (
-        <div className="player__subtitle-loading" role="status" aria-live="polite">
+      {subtitleLoadingPresence.mounted && (
+        <div
+          className="player__subtitle-loading"
+          data-state={subtitleLoadingPresence.state}
+          onAnimationEnd={subtitleLoadingPresence.onAnimationEnd}
+          role="status"
+          aria-live="polite"
+        >
           <Spinner className="spinner--sm" />
           <span>Loading subtitles…</span>
         </div>
       )}
 
       {/* Error display */}
-      {shaka.status === 'error' && (
-        <div className="player__error" role="alert">
+      {errorPresence.mounted && (
+        <div
+          className="player__error"
+          data-state={errorPresence.state}
+          onAnimationEnd={errorPresence.onAnimationEnd}
+          role="alert"
+        >
           <button
             type="button"
             className="player__error-close"
@@ -886,7 +906,7 @@ export const Player = forwardRef<PlayerHandle, PlayerProps>(function Player(
             <button
               type="button"
               className="btn btn--text btn--sm"
-              onClick={() => window.history.back()}
+              onClick={goBack}
             >
               <Icon name="back" size={16} />
               Go back
@@ -1007,8 +1027,8 @@ export const Player = forwardRef<PlayerHandle, PlayerProps>(function Player(
             />
           </div>
 
-          {/* Popover Menus & Sheets - only mounted when actively opened */}
-          {menu !== null && (
+          {/* Popover Menus & Sheets - kept mounted through exit transition */}
+          {menuPresence.mounted && (
             <PlayerMenus
               menu={menu}
               menuAnchor={menuAnchor}
@@ -1051,6 +1071,10 @@ export const Player = forwardRef<PlayerHandle, PlayerProps>(function Player(
               onSetSleepTimer={handleSetSleepTimer}
               showDebugConsole={showDebugConsole}
               onToggleDebugConsole={toggleDebugConsole}
+              videoId={videoId}
+              currentTime={shaka.currentTime}
+              chapters={visibleChapters}
+              onSeekTo={shaka.seekTo}
             />
           )}
         </>
@@ -1058,9 +1082,12 @@ export const Player = forwardRef<PlayerHandle, PlayerProps>(function Player(
     </>
   )}
 
-  {showDebugConsole && (
-    <PlayerDebugConsole
+  {debugPresence.mounted && (
+    <DebugConsoleBridge
       logs={debugLogs}
+      getStats={shaka.getStreamStats}
+      closing={debugPresence.closing}
+      onAnimationEnd={debugPresence.onAnimationEnd}
       onClear={clearDebugLogs}
       onClose={() => setShowDebugConsole(false)}
     />
@@ -1068,3 +1095,36 @@ export const Player = forwardRef<PlayerHandle, PlayerProps>(function Player(
 </div>
   )
 })
+
+function DebugConsoleBridge({
+  logs,
+  getStats,
+  closing,
+  onAnimationEnd,
+  onClear,
+  onClose
+}: {
+  logs: ReturnType<typeof usePlayerDebugLogs>['logs']
+  getStats: () => StreamStatsSnapshot
+  closing?: boolean
+  onAnimationEnd?: (event: React.AnimationEvent<HTMLDivElement>) => void
+  onClear: () => void
+  onClose: () => void
+}): React.JSX.Element {
+  const [stats, setStats] = useState<StreamStatsSnapshot>(() => getStats())
+  useEffect(() => {
+    setStats(getStats())
+    const id = window.setInterval(() => setStats(getStats()), 1000)
+    return () => window.clearInterval(id)
+  }, [getStats])
+  return (
+    <PlayerDebugConsole
+      logs={logs}
+      stats={stats}
+      closing={closing}
+      onAnimationEnd={onAnimationEnd}
+      onClear={onClear}
+      onClose={onClose}
+    />
+  )
+}

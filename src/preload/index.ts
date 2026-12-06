@@ -93,6 +93,8 @@ const api: AppApi = {
   getPlaylists: () => ipcRenderer.invoke('playlists:get'),
   createPlaylist: (name: string, source?: PlaylistSource) =>
     ipcRenderer.invoke('playlists:create', name, source),
+  createPlaylistWithVideos: (name: string, videos: PlaylistVideo[]) =>
+    ipcRenderer.invoke('playlists:create-with-videos', name, videos),
   renamePlaylist: (id: string, name: string) => ipcRenderer.invoke('playlists:rename', id, name),
   deletePlaylist: (id: string) => ipcRenderer.invoke('playlists:delete', id),
   addToPlaylist: (id: string, video: PlaylistVideo) =>

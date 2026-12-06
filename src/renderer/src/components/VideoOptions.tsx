@@ -4,6 +4,7 @@ import { OverflowButton } from './OverflowButton'
 import { AddToPlaylistDialog } from './AddToPlaylistDialog'
 import { useCopyLink, videoUrl } from '../lib/copyLink'
 import { toPlaylistVideo } from '../lib/map'
+import { usePresenceValue } from '../lib/usePresence'
 import type { PlaylistVideo } from '../../../shared/types'
 
 /**
@@ -31,6 +32,7 @@ export function VideoOptions({
 }): React.JSX.Element {
   const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null)
   const [addVideo, setAddVideo] = useState<PlaylistVideo | null>(null)
+  const dialogPresence = usePresenceValue(addVideo, 200)
   const copyLink = useCopyLink()
 
   // The dialog needs a full `PlaylistVideo`; `toPlaylistVideo` is the same
@@ -64,7 +66,13 @@ export function VideoOptions({
         />
       </Menu>
 
-      {addVideo && <AddToPlaylistDialog video={addVideo} onClose={() => setAddVideo(null)} />}
+      {dialogPresence.mounted && dialogPresence.value && (
+        <AddToPlaylistDialog
+          video={dialogPresence.value}
+          open={addVideo != null}
+          onClose={() => setAddVideo(null)}
+        />
+      )}
     </>
   )
 }

@@ -4,10 +4,11 @@ import { Icon } from './Icons'
 import { useBrokenImage } from '../lib/useBrokenImage'
 import { navigate } from '../lib/router'
 import { activationProps } from '../lib/keyboard'
-import { useApp } from '../state/AppContext'
+import { useSavedChannels } from '../state/AppContext'
 import type { SavedChannel } from '../../../shared/types'
 
 interface RandomChannelDialogProps {
+  open?: boolean
   onClose: () => void
   initialFolder?: string
   initialLabel?: string
@@ -113,12 +114,13 @@ function ScopeCheckboxChip({
 }
 
 export function RandomChannelDialog({
+  open = true,
   onClose,
   initialFolder = 'all',
   initialLabel = 'all',
   initialFavoritesOnly = false
 }: RandomChannelDialogProps): React.JSX.Element {
-  const { savedChannels, channelFolders } = useApp()
+  const { savedChannels, channelFolders } = useSavedChannels()
 
   // Collect all unique labels
   const allLabels = useMemo(() => {
@@ -354,6 +356,7 @@ export function RandomChannelDialog({
   return (
     <Dialog
       title="Random Channel"
+      open={open}
       onClose={onClose}
       className="random-channel-dialog random-channel-dialog--simplified"
     >

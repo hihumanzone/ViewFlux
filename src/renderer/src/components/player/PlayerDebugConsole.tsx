@@ -1,10 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import type { LogSubsystem, PlaybackLogEntry } from '../../../../shared/types'
 import { Icon } from '../Icons'
+import { Collapsible } from '../Collapsible'
 import { formatLogsForClipboard } from './usePlayerDebugLogs'
+import type { StreamStatsSnapshot } from './types'
 
 export interface PlayerDebugConsoleProps {
   logs: PlaybackLogEntry[]
+  stats?: StreamStatsSnapshot | null
+  closing?: boolean
+  onAnimationEnd?: (event: React.AnimationEvent<HTMLDivElement>) => void
   onClear: () => void
   onClose: () => void
 }
@@ -13,6 +18,9 @@ type FilterCategory = 'ALL' | 'ERRORS' | 'NETWORK' | 'RECOVERY' | 'SHAKA'
 
 export function PlayerDebugConsole({
   logs,
+  stats,
+  closing = false,
+  onAnimationEnd,
   onClear,
   onClose
 }: PlayerDebugConsoleProps): React.JSX.Element {
@@ -21,6 +29,13 @@ export function PlayerDebugConsole({
   const [expandedLogIds, setExpandedLogIds] = useState<Set<string>>(new Set())
   const [copied, setCopied] = useState(false)
   const logContainerRef = useRef<HTMLDivElement | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+    }
+  }, [])
 
   const filteredLogs = useMemo(() => {
     switch (filter) {
@@ -61,7 +76,11 @@ export function PlayerDebugConsole({
     try {
       await navigator.clipboard.writeText(text)
       setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null
+        setCopied(false)
+      }, 2000)
     } catch (err) {
       console.error('Failed to copy logs to clipboard:', err)
     }
@@ -112,8 +131,10 @@ export function PlayerDebugConsole({
   return (
     <div
       className="player__debug-console"
+      data-state={closing ? 'closing' : 'open'}
       role="region"
       aria-label="Player Technical Debug Console"
+      onAnimationEnd={onAnimationEnd}
       onClick={(e) => e.stopPropagation()}
     >
       {/* Header */}
@@ -181,6 +202,49 @@ export function PlayerDebugConsole({
         </div>
       </div>
 
+      {stats && (
+        <div className="player__debug-stats" aria-label="Live stream health">
+          <div className="player__debug-stat">
+            <span className="player__debug-stat-label">Mode</span>
+            <span className="player__debug-stat-val">{stats.mode}</span>
+          </div>
+          {stats.resolution && (
+            <div className="player__debug-stat">
+              <span className="player__debug-stat-label">Res</span>
+              <span className="player__debug-stat-val">{stats.resolution}</span>
+            </div>
+          )}
+          {(stats.videoCodec || stats.audioCodec) && (
+            <div className="player__debug-stat">
+              <span className="player__debug-stat-label">Codecs</span>
+              <span className="player__debug-stat-val">
+                {[stats.videoCodec, stats.audioCodec].filter(Boolean).join(' / ')}
+              </span>
+            </div>
+          )}
+          {stats.estimatedBandwidthKbps != null && (
+            <div className="player__debug-stat">
+              <span className="player__debug-stat-label">Bandwidth</span>
+              <span className="player__debug-stat-val">
+                {stats.estimatedBandwidthKbps >= 1000
+                  ? `${(stats.estimatedBandwidthKbps / 1000).toFixed(1)} Mbps`
+                  : `${stats.estimatedBandwidthKbps} kbps`}
+              </span>
+            </div>
+          )}
+          <div className="player__debug-stat">
+            <span className="player__debug-stat-label">Buffer</span>
+            <span className="player__debug-stat-val">{stats.bufferedAheadSec}s</span>
+          </div>
+          <div className="player__debug-stat">
+            <span className="player__debug-stat-label">Dropped</span>
+            <span className="player__debug-stat-val">
+              {stats.droppedFrames} / {stats.decodedFrames}
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Log list */}
       <div className="player__debug-body" ref={logContainerRef}>
         {filteredLogs.length === 0 ? (
@@ -224,7 +288,7 @@ export function PlayerDebugConsole({
                 </div>
 
                 {/* Technical drill-down */}
-                {isExpanded && (
+                <Collapsible open={isExpanded} durationMs={220}>
                   <div
                     className="player__debug-details"
                     onClick={(e) => e.stopPropagation()}
@@ -262,7 +326,7 @@ export function PlayerDebugConsole({
                       </div>
                     )}
                   </div>
-                )}
+                </Collapsible>
               </div>
             )
           })

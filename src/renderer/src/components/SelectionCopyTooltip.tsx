@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from './Icons'
+import { usePresenceValue } from '../lib/usePresence'
 
 interface TooltipPosition {
   top: number
@@ -121,27 +122,35 @@ export function SelectionCopyTooltip(): React.JSX.Element | null {
     }
   }, [])
 
-  if (!pos || typeof document === 'undefined') return null
+  const presence = usePresenceValue(pos, 150)
+  const displayPos = presence.value
+  if (!presence.mounted || !displayPos || typeof document === 'undefined') return null
 
   const handleCopyClick = (e: React.MouseEvent): void => {
     e.preventDefault()
     e.stopPropagation()
-    void navigator.clipboard.writeText(pos.text).catch(() => undefined)
-    setPos((prev) => (prev ? { ...prev, copied: true } : null))
-    if (timerRef.current) window.clearTimeout(timerRef.current)
-    timerRef.current = window.setTimeout(() => {
-      setPos((curr) => (curr ? { ...curr, copied: false } : null))
-    }, 2000)
+    void navigator.clipboard
+      .writeText(displayPos.text)
+      .then(() => {
+        setPos((prev) => (prev ? { ...prev, copied: true } : null))
+        if (timerRef.current) window.clearTimeout(timerRef.current)
+        timerRef.current = window.setTimeout(() => {
+          setPos((curr) => (curr ? { ...curr, copied: false } : null))
+        }, 2000)
+      })
+      .catch(() => undefined)
   }
 
   return createPortal(
     <button
       type="button"
-      className={`selection-copy-pill${pos.copied ? ' selection-copy-pill--copied' : ''}`}
+      className={`selection-copy-pill${displayPos.copied ? ' selection-copy-pill--copied' : ''}`}
+      data-state={presence.state}
       style={{
-        top: `${pos.top}px`,
-        left: `${pos.left}px`
+        top: `${displayPos.top}px`,
+        left: `${displayPos.left}px`
       }}
+      onAnimationEnd={presence.onAnimationEnd}
       onMouseDown={(e) => {
         // Prevent clearing text selection when clicking the pill
         e.preventDefault()
@@ -151,8 +160,8 @@ export function SelectionCopyTooltip(): React.JSX.Element | null {
       title="Copy selected text"
       aria-label="Copy selected text"
     >
-      <Icon name={pos.copied ? 'check' : 'copy'} size={14} />
-      <span>{pos.copied ? 'Copied!' : 'Copy'}</span>
+      <Icon name={displayPos.copied ? 'check' : 'copy'} size={14} />
+      <span>{displayPos.copied ? 'Copied!' : 'Copy'}</span>
     </button>,
     document.body
   )

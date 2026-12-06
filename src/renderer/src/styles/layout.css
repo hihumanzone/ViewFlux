@@ -35,8 +35,7 @@
   align-items: center;
   gap: 8px;
   padding: 0 12px;
-  background: color-mix(in srgb, var(--surface) 85%, transparent);
-  backdrop-filter: blur(20px) saturate(180%);
+  background: var(--surface);
   border-bottom: 1px solid color-mix(in srgb, var(--outline-variant) 40%, transparent);
   -webkit-app-region: drag;
   z-index: 30;
@@ -51,15 +50,14 @@
 /* Windows & Linux: Offset titlebar content to leave safe area for native Window Controls Overlay */
 :root[data-platform='win32'] .titlebar:not([data-has-wco='false']),
 :root[data-platform='linux'] .titlebar:not([data-has-wco='false']) {
-  padding-right: calc(100vw - env(titlebar-area-width, calc(100vw - 138px)) + 12px);
+  padding-right: calc(100vw - env(titlebar-area-width, calc(100vw - 138px)) + 8px);
 }
 
-:root[data-platform='win32'] .titlebar[data-has-wco='false'],
-:root[data-platform='linux'] .titlebar[data-has-wco='false'] {
+:root:not([data-platform='darwin']) .titlebar[data-has-wco='false'] {
   padding-right: 0;
 }
 
-.titlebar button {
+.titlebar button:not(.titlebar__window-btn) {
   -webkit-app-region: no-drag;
   display: grid;
   place-items: center;
@@ -71,13 +69,13 @@
     transform var(--t-fast) var(--ease-spring);
 }
 
-.titlebar button:hover {
+.titlebar button:not(.titlebar__window-btn):hover {
   background: var(--surface-2);
   color: var(--on-surface);
   transform: scale(1.06);
 }
 
-.titlebar button:active {
+.titlebar button:not(.titlebar__window-btn):active {
   transform: scale(0.92);
 }
 
@@ -120,41 +118,37 @@
 /* Fallback custom window controls when native WCO is not rendered */
 .titlebar__window-controls {
   display: flex;
-  align-items: center;
+  align-items: stretch;
+  gap: 0;
   height: 100%;
   margin-left: 4px;
   -webkit-app-region: no-drag;
 }
 
-.titlebar__window-btn {
+.titlebar .titlebar__window-btn {
   -webkit-app-region: no-drag;
   display: grid;
   place-items: center;
   width: 46px;
-  height: var(--titlebar-h);
-  border-radius: 0 !important;
+  height: 100%;
+  border-radius: 0;
   color: var(--on-surface-variant);
   transition: background var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out);
 }
 
-.titlebar__window-btn:hover {
+.titlebar .titlebar__window-btn:hover {
   background: var(--surface-2);
   color: var(--on-surface);
-  transform: none !important;
 }
 
-.titlebar__window-btn:active {
-  transform: none !important;
+.titlebar .titlebar__window-btn--close:hover {
+  background: #e81123;
+  color: #ffffff;
 }
 
-.titlebar__window-btn--close:hover {
-  background: #e81123 !important;
-  color: #ffffff !important;
-}
-
-.titlebar__window-btn--close:active {
-  background: #c4101e !important;
-  color: #ffffff !important;
+.titlebar .titlebar__window-btn--close:active {
+  background: #c4101e;
+  color: #ffffff;
 }
 
 /* ---- Sidebar (Material 3 Expressive Navigation Rail & Dock) ---- */

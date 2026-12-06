@@ -1,7 +1,9 @@
 import { memo, useMemo, type ReactNode } from 'react'
+import { Icon } from './Icons'
 import { formatDuration, safeText } from '../lib/format'
 import { navigate, routeLinkProps } from '../lib/router'
-import { useApp } from '../state/AppContext'
+import { useBrokenImage } from '../lib/useBrokenImage'
+import { useVideoHistoryEntry } from '../state/AppContext'
 
 export interface ListRowProps {
   /** Hash route the row opens, e.g. `#/watch/<id>` or `#/watch/<id>?list=<id>`. */
@@ -54,8 +56,8 @@ export const ListRow = memo(function ListRow({
   thumbSquare,
   actions
 }: ListRowProps): React.JSX.Element {
-  const { getHistoryEntry } = useApp()
   const hasDuration = duration != null && duration > 0
+  const { broken: thumbBroken, onError: onThumbError } = useBrokenImage(thumbnail)
 
   const resolvedVideoId = useMemo(() => {
     if (videoId) return videoId
@@ -68,18 +70,18 @@ export const ListRow = memo(function ListRow({
     return null
   }, [videoId, to])
 
+  const historyEntry = useVideoHistoryEntry(thumbnailOverlay === undefined ? resolvedVideoId : null)
+
   const historyProgress = useMemo(() => {
-    if (thumbnailOverlay !== undefined || !resolvedVideoId) return null
-    const match = getHistoryEntry(resolvedVideoId)
-    if (!match || match.position <= 0) return null
-    const dur = match.duration || duration
+    if (thumbnailOverlay !== undefined || !historyEntry || historyEntry.position <= 0) return null
+    const dur = historyEntry.duration || duration
     if (!dur || dur <= 0) return null
-    const pct = Math.min(100, Math.max(0, (match.position / dur) * 100))
+    const pct = Math.min(100, Math.max(0, (historyEntry.position / dur) * 100))
     return {
       percent: pct,
-      position: match.position
+      position: historyEntry.position
     }
-  }, [thumbnailOverlay, resolvedVideoId, getHistoryEntry, duration])
+  }, [thumbnailOverlay, historyEntry, duration])
 
   const effectiveHasProgress =
     hasProgress ?? (historyProgress != null && historyProgress.percent > 0)
@@ -109,7 +111,19 @@ export const ListRow = memo(function ListRow({
       onClick={onRowClick}
     >
       <div className="list-row__thumb-wrap">
-        <img className="list-row__thumb" src={thumbnail} alt="" loading="lazy" />
+        {thumbnail && !thumbBroken ? (
+          <img
+            className="list-row__thumb"
+            src={thumbnail}
+            alt=""
+            loading="lazy"
+            onError={onThumbError}
+          />
+        ) : (
+          <div className="list-row__thumb list-row__thumb--fallback" aria-hidden="true">
+            <Icon name={thumbSquare ? 'music_note' : 'play'} size={20} />
+          </div>
+        )}
         {effectiveOverlay}
         {hasDuration ? (
           <span

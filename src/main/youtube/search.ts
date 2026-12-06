@@ -155,24 +155,27 @@ export class SearchService {
     return Array.isArray(inner) ? inner : []
   }
 
-  async searchMore(token: string): Promise<SearchPage> {
-    const entry = this.tokens.get(token)
-    if (!entry) return { items: [], continuation: null }
-    const next = (await entry.feed.getContinuation()) as Continuable
-    this.tokens.delete(token)
-    return {
-      items: this.searchItems(
-        entry.kind === 'search:music'
-          ? this.allMusicItems(next)
-          : entry.kind === 'search:albums'
-            ? this.musicItems(next)
-            : (next as { results?: unknown[] }).results ?? [],
-        entry.kind
-      ),
-      continuation: next.has_continuation
-        ? this.tokens.set({ kind: entry.kind, feed: next })
-        : null
-    }
+  searchMore(token: string): Promise<SearchPage> {
+    return this.tokens.consumeOnce(
+      token,
+      async (entry) => {
+        const next = (await entry.feed.getContinuation()) as Continuable
+        return {
+          items: this.searchItems(
+            entry.kind === 'search:music'
+              ? this.allMusicItems(next)
+              : entry.kind === 'search:albums'
+                ? this.musicItems(next)
+                : (next as { results?: unknown[] }).results ?? [],
+            entry.kind
+          ),
+          continuation: next.has_continuation
+            ? this.tokens.set({ kind: entry.kind, feed: next })
+            : null
+        }
+      },
+      () => ({ items: [], continuation: null })
+    )
   }
 
   async suggestions(query: string): Promise<string[]> {

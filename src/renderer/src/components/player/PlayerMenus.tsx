@@ -1,14 +1,16 @@
-import { memo, useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from '../Icons'
 import { Menu, MenuItem } from '../Menu'
 import { SliderField } from '../SliderField'
 import { SubtitleStyleControls } from '../SubtitleStyleControls'
 import { Switch } from '../Switch'
 import { PLAYBACK_SPEEDS as SPEEDS } from '../../../../shared/media'
+import { useCopyLink, videoUrl } from '../../lib/copyLink'
 import { formatTime } from '../../lib/format'
 import {
   sameLanguage,
   type AudioTrack,
+  type Chapter,
   type MenuKind,
   type SubtitleStyle,
   type TextTrack,
@@ -61,6 +63,10 @@ export interface PlayerMenusProps {
   onSetSleepTimer?: (minutes: number | null) => void
   showDebugConsole?: boolean
   onToggleDebugConsole?: () => void
+  videoId?: string
+  currentTime?: number
+  chapters?: Chapter[]
+  onSeekTo?: (time: number) => void
 }
 
 export const PlayerMenus = memo(function PlayerMenus({
@@ -104,8 +110,13 @@ export const PlayerMenus = memo(function PlayerMenus({
   sleepTimerRemainingSec,
   onSetSleepTimer,
   showDebugConsole,
-  onToggleDebugConsole
+  onToggleDebugConsole,
+  videoId,
+  currentTime = 0,
+  chapters = [],
+  onSeekTo
 }: PlayerMenusProps): React.JSX.Element {
+  const copyLink = useCopyLink()
   const safeRate = Number.isFinite(rate) && rate >= 0.25 ? rate : 1
   const sleepTimerSliderValue =
     sleepTimerRemainingSec != null && sleepTimerMinutes != null && sleepTimerMinutes > 0
@@ -129,8 +140,14 @@ export const PlayerMenus = memo(function PlayerMenus({
     [isLive, nativeTracks.length, translationLanguages]
   )
 
+  const prevMenuRef = useRef<MenuKind | null>(menu)
   useEffect(() => {
-    if (menu !== 'captions' || !canAutoTranslate) {
+    const prevMenu = prevMenuRef.current
+    prevMenuRef.current = menu
+    if (!canAutoTranslate || (menu !== null && menu !== 'captions')) {
+      setCaptionsSubmenu('main')
+      setTranslateSearch('')
+    } else if (menu === 'captions' && prevMenu !== 'captions') {
       setCaptionsSubmenu('main')
       setTranslateSearch('')
     }
@@ -304,6 +321,34 @@ export const PlayerMenus = memo(function PlayerMenus({
             }}
           />
         </div>
+
+        {videoId && (
+          <div className="sheet__row sheet__row--toggle">
+            <div>
+              <div className="sheet__label">
+                {!isLive && currentTime >= 1 ? `Copy link at ${formatTime(currentTime)}` : 'Copy video link'}
+              </div>
+              <div className="sheet__hint">Copy shareable URL to your clipboard.</div>
+            </div>
+            <button
+              type="button"
+              className="btn btn--tonal btn--sm"
+              onClick={() => {
+                const timestamped = !isLive && currentTime >= 1 ? Math.floor(currentTime) : null
+                copyLink(
+                  videoUrl(videoId, timestamped),
+                  timestamped != null
+                    ? `Copied link at ${formatTime(timestamped)}`
+                    : 'Link copied to clipboard'
+                )
+                onClose()
+              }}
+            >
+              <Icon name="link" size={16} />
+              Copy
+            </button>
+          </div>
+        )}
       </Menu>
 
       {/* 2. Quality Menu */}
@@ -563,7 +608,54 @@ export const PlayerMenus = memo(function PlayerMenus({
             }}
           />
         )}
+        {videoId && (
+          <MenuItem
+            icon="link"
+            label={!isLive && currentTime >= 1 ? `Copy link at ${formatTime(currentTime)}` : 'Copy link'}
+            onSelect={() => {
+              const timestamped = !isLive && currentTime >= 1 ? Math.floor(currentTime) : null
+              copyLink(
+                videoUrl(videoId, timestamped),
+                timestamped != null
+                  ? `Copied link at ${formatTime(timestamped)}`
+                  : 'Link copied to clipboard'
+              )
+              onClose()
+            }}
+          />
+        )}
       </Menu>
+
+      {/* 6. Chapters Menu (accessible even in fullscreen from the chapter pill) */}
+      {!isLive && chapters.length > 0 && (
+        <Menu
+          anchor={menuAnchor}
+          open={menu === 'chapters'}
+          onClose={onClose}
+          align="start"
+          gap={20}
+          prefer="above"
+          title="Chapters"
+          className="menu--chapters"
+          checkable
+        >
+          {chapters.map((ch) => {
+            const active = currentTime >= ch.start && currentTime < ch.end
+            return (
+              <MenuItem
+                key={`${ch.start}-${ch.title}`}
+                label={ch.title}
+                hint={formatTime(ch.start)}
+                selected={active}
+                onSelect={() => {
+                  onSeekTo?.(ch.start)
+                  onClose()
+                }}
+              />
+            )
+          })}
+        </Menu>
+      )}
     </>
   )
 })

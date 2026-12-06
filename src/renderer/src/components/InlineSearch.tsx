@@ -1,5 +1,6 @@
 import { useRef, type FormEvent } from 'react'
 import { Icon } from './Icons'
+import { usePresence } from '../lib/usePresence'
 import { resolveYouTubeUrl } from '../lib/youtubeUrl'
 import { navigate } from '../lib/router'
 
@@ -30,6 +31,7 @@ export function InlineSearch({
   className
 }: InlineSearchProps): React.JSX.Element {
   const inputRef = useRef<HTMLInputElement>(null)
+  const clearPresence = usePresence(Boolean(value), 140)
 
   const handlePaste = (event: React.ClipboardEvent<HTMLInputElement>): void => {
     const text = event.clipboardData?.getData('text')
@@ -86,10 +88,12 @@ export function InlineSearch({
           onPaste={handlePaste}
           onDrop={handleDrop}
         />
-        {value && (
+        {clearPresence.mounted && (
           <button
             type="button"
             className="icon-btn icon-btn--sm search-bar__clear"
+            data-state={clearPresence.state}
+            onAnimationEnd={clearPresence.onAnimationEnd}
             aria-label="Clear search"
             onClick={() => {
               onChange('')

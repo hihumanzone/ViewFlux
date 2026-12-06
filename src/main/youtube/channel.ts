@@ -280,13 +280,33 @@ export class ChannelService {
     return Array.isArray(thumbs) ? pickThumbnail(thumbs, 1280) || null : null
   }
 
+  private channelContext(
+    channel: any,
+    fallbackId: string,
+    overrideAuthor?: string | null
+  ): { author?: string; authorId: string | null; authorAvatar: string | null } {
+    const meta = channel?.metadata ?? {}
+    const headerContent = channel?.header?.content ?? {}
+    const headerAvatar =
+      headerContent.image?.avatar?.image ??
+      headerContent.image?.avatar?.sources ??
+      headerContent.avatar?.image ??
+      channel?.header?.avatar
+    const canonicalId = (meta.external_id as string) || (channel?.id as string) || fallbackId
+    const avatar =
+      (meta.avatar ? pickThumbnail(meta.avatar, 240) : null) ||
+      (Array.isArray(headerAvatar) ? pickThumbnail(headerAvatar, 240) : null) ||
+      null
+    return {
+      author: overrideAuthor ?? (text(meta.title) || undefined),
+      authorId: canonicalId || null,
+      authorAvatar: avatar
+    }
+  }
+
   async getChannelVideos(id: string, sort: ChannelSort): Promise<ChannelVideosPage> {
     const channel = await this.getChannel(id)
-    const ctx = {
-      author: text(channel.metadata?.title) || null,
-      authorId: id as string | null,
-      authorAvatar: pickThumbnail(channel.metadata?.avatar, 240) || null
-    }
+    const ctx = this.channelContext(channel, id)
     let feed: Continuable
     try {
       feed = (await channel.getVideos()) as Continuable
@@ -319,30 +339,29 @@ export class ChannelService {
     }
   }
 
-  async channelVideosMore(token: string): Promise<ChannelVideosPage> {
-    const entry = this.tokens.get(token)
-    if (!entry) return { items: [], continuation: null }
-    const next = (await entry.feed.getContinuation()) as Continuable
-    this.tokens.delete(token)
-    const ctx =
-      entry.ctx as
-        | { author?: string; authorId?: string | null; authorAvatar?: string | null }
-        | undefined
-    return {
-      items: feedVideos(next, ctx),
-      continuation: next.has_continuation
-        ? this.tokens.set({ kind: 'channel:videos', feed: next, ctx })
-        : null
-    }
+  channelVideosMore(token: string): Promise<ChannelVideosPage> {
+    return this.tokens.consumeOnce(
+      token,
+      async (entry) => {
+        const next = (await entry.feed.getContinuation()) as Continuable
+        const ctx =
+          entry.ctx as
+            | { author?: string; authorId?: string | null; authorAvatar?: string | null }
+            | undefined
+        return {
+          items: feedVideos(next, ctx),
+          continuation: next.has_continuation
+            ? this.tokens.set({ kind: 'channel:videos', feed: next, ctx })
+            : null
+        }
+      },
+      () => ({ items: [], continuation: null })
+    )
   }
 
   async getChannelLiveStreams(id: string): Promise<ChannelVideosPage> {
     const channel = await this.getChannel(id)
-    const ctx = {
-      author: text(channel.metadata?.title) || null,
-      authorId: id as string | null,
-      authorAvatar: pickThumbnail(channel.metadata?.avatar, 240) || null
-    }
+    const ctx = this.channelContext(channel, id)
     let feed: Continuable
     try {
       feed = (await channel.getLiveStreams()) as Continuable
@@ -362,25 +381,28 @@ export class ChannelService {
     }
   }
 
-  async channelLiveStreamsMore(token: string): Promise<ChannelVideosPage> {
-    const entry = this.tokens.get(token)
-    if (!entry) return { items: [], continuation: null }
-    const next = (await entry.feed.getContinuation()) as Continuable
-    this.tokens.delete(token)
-    const ctx =
-      entry.ctx as
-        | { author?: string; authorId?: string | null; authorAvatar?: string | null }
-        | undefined
-    const items = feedVideos(next, ctx).map((v) => ({
-      ...v,
-      isStreamed: !v.isLive ? true : v.isStreamed
-    }))
-    return {
-      items,
-      continuation: next.has_continuation
-        ? this.tokens.set({ kind: 'channel:live', feed: next, ctx })
-        : null
-    }
+  channelLiveStreamsMore(token: string): Promise<ChannelVideosPage> {
+    return this.tokens.consumeOnce(
+      token,
+      async (entry) => {
+        const next = (await entry.feed.getContinuation()) as Continuable
+        const ctx =
+          entry.ctx as
+            | { author?: string; authorId?: string | null; authorAvatar?: string | null }
+            | undefined
+        const items = feedVideos(next, ctx).map((v) => ({
+          ...v,
+          isStreamed: !v.isLive ? true : v.isStreamed
+        }))
+        return {
+          items,
+          continuation: next.has_continuation
+            ? this.tokens.set({ kind: 'channel:live', feed: next, ctx })
+            : null
+        }
+      },
+      () => ({ items: [], continuation: null })
+    )
   }
 
   async getSavedChannelsFeed(
@@ -500,11 +522,7 @@ export class ChannelService {
 
   async getChannelPlaylists(id: string): Promise<{ items: PlaylistSummary[]; continuation: string | null }> {
     const channel = await this.getChannel(id)
-    const ctx = {
-      author: text(channel.metadata?.title) || null,
-      authorId: id as string | null,
-      authorAvatar: pickThumbnail(channel.metadata?.avatar, 240) || null
-    }
+    const ctx = this.channelContext(channel, id)
     let feed: PlaylistFeed
     try {
       feed = (await channel.getPlaylists()) as PlaylistFeed
@@ -520,20 +538,23 @@ export class ChannelService {
     }
   }
 
-  async channelPlaylistsMore(token: string): Promise<{ items: PlaylistSummary[]; continuation: string | null }> {
-    const entry = this.tokens.get(token)
-    if (!entry) return { items: [], continuation: null }
-    const next = (await entry.feed.getContinuation()) as PlaylistFeed
-    this.tokens.delete(token)
-    const ctx = entry.ctx as
-      | { author?: string | null; authorId?: string | null; authorAvatar?: string | null }
-      | undefined
-    return {
-      items: feedPlaylists(next, false, ctx),
-      continuation: next.has_continuation
-        ? this.tokens.set({ kind: 'channel:playlists', feed: next, ctx })
-        : null
-    }
+  channelPlaylistsMore(token: string): Promise<{ items: PlaylistSummary[]; continuation: string | null }> {
+    return this.tokens.consumeOnce(
+      token,
+      async (entry) => {
+        const next = (await entry.feed.getContinuation()) as PlaylistFeed
+        const ctx = entry.ctx as
+          | { author?: string | null; authorId?: string | null; authorAvatar?: string | null }
+          | undefined
+        return {
+          items: feedPlaylists(next, false, ctx),
+          continuation: next.has_continuation
+            ? this.tokens.set({ kind: 'channel:playlists', feed: next, ctx })
+            : null
+        }
+      },
+      () => ({ items: [], continuation: null })
+    )
   }
 
   private browseMemos(response: unknown): NodeMemo[] {
@@ -664,11 +685,7 @@ export class ChannelService {
     const channel = await this.getChannel(id)
     const rawTitle = text(channel.metadata?.music_artist_name || channel.metadata?.title)
     const cleanAuthor = rawTitle ? rawTitle.replace(/\s*-\s*Topic$/i, '').trim() : null
-    const ctx = {
-      author: cleanAuthor,
-      authorId: id as string | null,
-      authorAvatar: pickThumbnail(channel.metadata?.avatar, 240) || null
-    }
+    const ctx = this.channelContext(channel, id, cleanAuthor)
     let feed: PlaylistFeed | null = null
     try {
       feed = (await channel.getReleases()) as PlaylistFeed
@@ -689,20 +706,23 @@ export class ChannelService {
     }
   }
 
-  async channelReleasesMore(token: string): Promise<{ items: PlaylistSummary[]; continuation: string | null }> {
-    const entry = this.tokens.get(token)
-    if (!entry) return { items: [], continuation: null }
-    const next = (await entry.feed.getContinuation()) as PlaylistFeed
-    this.tokens.delete(token)
-    const ctx = entry.ctx as
-      | { author?: string | null; authorId?: string | null; authorAvatar?: string | null }
-      | undefined
-    return {
-      items: feedPlaylists(next, true, ctx),
-      continuation: next.has_continuation
-        ? this.tokens.set({ kind: 'channel:releases', feed: next, ctx })
-        : null
-    }
+  channelReleasesMore(token: string): Promise<{ items: PlaylistSummary[]; continuation: string | null }> {
+    return this.tokens.consumeOnce(
+      token,
+      async (entry) => {
+        const next = (await entry.feed.getContinuation()) as PlaylistFeed
+        const ctx = entry.ctx as
+          | { author?: string | null; authorId?: string | null; authorAvatar?: string | null }
+          | undefined
+        return {
+          items: feedPlaylists(next, true, ctx),
+          continuation: next.has_continuation
+            ? this.tokens.set({ kind: 'channel:releases', feed: next, ctx })
+            : null
+        }
+      },
+      () => ({ items: [], continuation: null })
+    )
   }
 
   async getChannelAbout(id: string): Promise<AboutInfo> {

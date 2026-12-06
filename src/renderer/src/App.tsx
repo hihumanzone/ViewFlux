@@ -9,6 +9,7 @@ import { goBack, goForward, navigate, parse, useRoute, type Route } from './lib/
 import { scrollPageToTop } from './lib/scroll'
 import { clearPlaylistSession } from './lib/playlistSession'
 import { clearSleepTimer } from './lib/sleepTimer'
+import { usePresence, usePresenceValue } from './lib/usePresence'
 import { SearchPage } from './pages/SearchPage'
 import { WatchPage } from './pages/WatchPage'
 import { PlaylistsPage } from './pages/PlaylistsPage'
@@ -52,6 +53,7 @@ export function App(): React.JSX.Element {
   const route = useRoute()
   const key = useMemo(() => routeKey(route), [route])
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const shortcutsPresence = usePresence(shortcutsOpen, 200)
 
   const [activeWatch, setActiveWatch] = useState<{
     videoId: string
@@ -69,15 +71,20 @@ export function App(): React.JSX.Element {
     if (route.name === 'watch') {
       setActiveWatch((prev) => {
         if (prev?.videoId === route.videoId && prev?.listId === route.listId) {
-          return prev
+          if (route.time == null || prev.time === route.time) return prev
+          return { ...prev, time: route.time }
         }
         return { videoId: route.videoId, listId: route.listId, time: route.time }
       })
     }
   }, [route])
 
+  const watchPresence = usePresenceValue(activeWatch, 190)
+  const displayedWatch = watchPresence.value
+  const miniClosing = Boolean(!activeWatch && watchPresence.mounted && route.name !== 'watch')
+
   const isMini = Boolean(
-    activeWatch && (route.name !== 'watch' || route.videoId !== activeWatch.videoId)
+    displayedWatch && (route.name !== 'watch' || route.videoId !== displayedWatch.videoId)
   )
 
 
@@ -195,13 +202,14 @@ export function App(): React.JSX.Element {
         {route.name !== 'watch' && (
           <ErrorBoundary resetKey={key}>{renderRoute(route)}</ErrorBoundary>
         )}
-        {activeWatch && (
+        {(activeWatch || miniClosing) && displayedWatch && (
           <WatchPage
-            key={activeWatch.videoId}
-            videoId={activeWatch.videoId}
-            listId={activeWatch.listId}
-            initialSeek={activeWatch.time}
+            key={displayedWatch.videoId}
+            videoId={displayedWatch.videoId}
+            listId={displayedWatch.listId}
+            initialSeek={displayedWatch.time}
             isMini={isMini}
+            miniClosing={miniClosing}
             onClose={() => {
               setActiveWatch(null)
               clearPlaylistSession()
@@ -209,9 +217,9 @@ export function App(): React.JSX.Element {
             }}
             onExpand={() =>
               navigate(
-                activeWatch.listId
-                  ? `#/watch/${activeWatch.videoId}?list=${activeWatch.listId}`
-                  : `#/watch/${activeWatch.videoId}`
+                displayedWatch.listId
+                  ? `#/watch/${displayedWatch.videoId}?list=${displayedWatch.listId}`
+                  : `#/watch/${displayedWatch.videoId}`
               )
             }
             onAdvanceVideo={(nextId) =>
@@ -222,7 +230,9 @@ export function App(): React.JSX.Element {
       </main>
       <ScrollToTop />
       <SelectionCopyTooltip />
-      {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
+      {shortcutsPresence.mounted && (
+        <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      )}
     </div>
   )
 }

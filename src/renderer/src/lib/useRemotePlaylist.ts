@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RemotePlaylist, VideoSummary } from '../../../shared/types'
 
 export interface RemotePlaylistState {
@@ -25,45 +25,58 @@ export function useRemotePlaylist(playlistId: string | null): RemotePlaylistStat
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [nonce, setNonce] = useState(0)
+  const genRef = useRef(0)
 
   useEffect(() => {
-    if (!playlistId) return
-    let cancelled = false
-    setLoading(true)
+    const gen = ++genRef.current
+    setPlaylist(null)
+    setItems([])
+    setContinuation(null)
+    setLoadingMore(false)
     setError(null)
+    if (!playlistId) {
+      setLoading(false)
+      return
+    }
+    setLoading(true)
     void window.api
       .getRemotePlaylist(playlistId)
       .then((result) => {
-        if (cancelled) return
+        if (genRef.current !== gen) return
         setPlaylist(result)
         setItems(result.items)
         setContinuation(result.continuation)
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err))
+        if (genRef.current === gen) {
+          setError(err instanceof Error ? err.message : String(err))
+        }
       })
       .finally(() => {
-        if (!cancelled) setLoading(false)
+        if (genRef.current === gen) setLoading(false)
       })
-    return () => {
-      cancelled = true
-    }
   }, [playlistId, nonce])
 
   const loadMore = useCallback((): void => {
     if (!continuation || loadingMore) return
+    const gen = genRef.current
     setLoadingMore(true)
     void window.api
       .remotePlaylistMore(continuation)
       .then((next) => {
+        if (genRef.current !== gen) return
         setItems((prev) => {
           const seen = new Set(prev.map((v) => v.videoId))
           return [...prev, ...next.items.filter((v) => !seen.has(v.videoId))]
         })
         setContinuation(next.continuation)
       })
-      .catch(() => setContinuation(null))
-      .finally(() => setLoadingMore(false))
+      .catch(() => {
+        if (genRef.current === gen) setContinuation(null)
+      })
+      .finally(() => {
+        if (genRef.current === gen) setLoadingMore(false)
+      })
   }, [continuation, loadingMore])
 
   const reload = useCallback((): void => setNonce((n) => n + 1), [])

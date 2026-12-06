@@ -523,6 +523,19 @@ select.input {
   width: 22px;
 }
 
+.switch:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.switch:disabled:hover::after {
+  width: 18px;
+}
+
+.switch--on:disabled:hover::after {
+  transform: translateX(20px);
+}
+
 /* ---- Checkbox ---- */
 .checkbox {
   display: grid;
@@ -683,6 +696,13 @@ select.input {
   height: 100%;
   object-fit: cover;
   transition: transform var(--t-slow) var(--ease-out);
+}
+
+.video-card__thumb--fallback {
+  display: grid;
+  place-items: center;
+  color: var(--on-surface-variant);
+  background: var(--surface-3);
 }
 
 .video-card:hover .video-card__thumb {
@@ -1453,6 +1473,11 @@ div.loader__spinner {
   animation: fade-in var(--t-fast) var(--ease-out) both;
 }
 
+.modal-backdrop[data-state='closing'] {
+  animation: fade-out var(--t-fast) var(--ease-out) forwards;
+  pointer-events: none;
+}
+
 .modal {
   width: 100%;
   max-width: 480px;
@@ -1465,6 +1490,11 @@ div.loader__spinner {
   box-shadow: var(--shadow-3), 0 0 40px -8px var(--primary-glow);
   animation: modal-in var(--t-med) var(--ease-spring) both;
   scrollbar-gutter: stable;
+}
+
+.modal[data-state='closing'] {
+  animation: modal-out 180ms var(--ease-emphasized-accel) forwards;
+  pointer-events: none;
 }
 
 .modal::-webkit-scrollbar {
@@ -1966,6 +1996,20 @@ div.loader__spinner {
   animation: menu-pop var(--t-fast) var(--ease-spring) both;
 }
 
+.menu[data-side='top'] {
+  animation: menu-pop-up var(--t-fast) var(--ease-spring) both;
+}
+
+.menu[data-state='closing'] {
+  animation: menu-out 150ms var(--ease-emphasized-accel) forwards;
+  pointer-events: none;
+}
+
+.menu[data-state='closing'][data-side='top'] {
+  animation: menu-out-up 150ms var(--ease-emphasized-accel) forwards;
+  pointer-events: none;
+}
+
 .menu__content {
   flex: 1 1 auto;
   min-height: 0;
@@ -1986,6 +2030,11 @@ div.loader__spinner {
 .menu--translate {
   width: 280px;
   min-width: 280px;
+}
+
+.menu--chapters {
+  min-width: 240px;
+  max-width: 340px;
 }
 
 .menu__content::-webkit-scrollbar,
@@ -2146,6 +2195,11 @@ div.loader__spinner {
   animation: toast-in var(--t-med) var(--ease-spring) both;
 }
 
+.toast[data-state='closing'] {
+  animation: toast-out 180ms var(--ease-emphasized-accel) forwards;
+  pointer-events: none;
+}
+
 .toast__message {
   flex: 1;
 }
@@ -2286,8 +2340,13 @@ div.loader__spinner {
   transition: background var(--t-fast) var(--ease-out), border-color var(--t-fast) var(--ease-out);
 }
 
-.select:hover {
+.select:hover:not(:disabled) {
   background: var(--surface-3);
+}
+
+.select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .select--open {

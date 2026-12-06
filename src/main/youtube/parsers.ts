@@ -1,3 +1,4 @@
+import { parseAgoDays, safeText } from '../../shared/text'
 import type {
   Chapter,
   Thumb
@@ -12,25 +13,7 @@ import type {
 // Text / number helpers
 // ---------------------------------------------------------------------------
 
-export function text(value: unknown): string {
-  if (value == null) return ''
-  if (typeof value === 'string') return value
-  if (typeof value === 'number') return String(value)
-  if (typeof value === 'object') {
-    const v = value as any
-    if (typeof v.text === 'string') return v.text
-    if (v.text && typeof v.text === 'object') return text(v.text)
-    if (Array.isArray(v.runs)) {
-      return v.runs.map((r: any) => (typeof r === 'object' ? r?.text ?? '' : String(r))).join('')
-    }
-    if (typeof v.simpleText === 'string') return v.simpleText
-    if (typeof v.toString === 'function') {
-      const out = v.toString()
-      if (typeof out === 'string' && out && out !== '[object Object]') return out
-    }
-  }
-  return ''
-}
+export const text = safeText
 
 
 export function parseCount(value: TextLike | string | null | undefined): number | null {
@@ -59,32 +42,61 @@ export function parseCompactCount(raw: string | null | undefined): number | null
 /** Parses "47:42" / "1:02:03" style duration text into seconds. */
 export function parseDurationText(raw: string | null | undefined): number | null {
   if (!raw || !raw.includes(':')) return null
+  return parseClockParts(raw)
+}
+
+function parseClockParts(raw: string): number | null {
   const parts = raw.trim().split(':').map((p) => Number.parseInt(p, 10))
-  if (parts.some((p) => !Number.isFinite(p))) return null
+  if (parts.length === 0 || parts.some((p) => !Number.isFinite(p) || p < 0)) return null
   return parts.reduce((acc, p) => acc * 60 + p, 0)
 }
 
-const AGO_REGEX = /(\d+)\s*(years?|yrs?|y|months?|mo|weeks?|w|days?|d|hours?|h|minutes?|min|m|seconds?|s)\b/i
-
-const AGO_DAYS_MULTIPLIER: Record<string, number> = {
-  y: 365, yr: 365, yrs: 365, year: 365, years: 365,
-  mo: 30, month: 30, months: 30,
-  w: 7, week: 7, weeks: 7,
-  d: 1, day: 1, days: 1,
-  h: 1 / 24, hour: 1 / 24, hours: 1 / 24,
-  m: 1 / 1440, min: 1 / 1440, minute: 1 / 1440, minutes: 1 / 1440,
-  s: 1 / 86400, sec: 1 / 86400, second: 1 / 86400, seconds: 1 / 86400
+/** Extracts an absolute epoch millisecond timestamp from YouTube date text or ISO timestamps. */
+export function parsePublishedTimestamp(
+  rawDate: string | null | undefined,
+  rawStartTimestamp?: unknown
+): number | null {
+  if (typeof rawStartTimestamp === 'string' && rawStartTimestamp) {
+    const parsed = Date.parse(rawStartTimestamp)
+    if (!Number.isNaN(parsed)) return parsed
+  }
+  if (!rawDate) return null
+  const dateMatch = rawDate.match(
+    /(?:streamed(?: live)?|premiered)?\s*(?:on\s+)?([A-Za-z]+ \d{1,2}, \d{4}|\d{4}-\d{2}-\d{2})/i
+  )
+  if (!dateMatch) return null
+  const parsed = Date.parse(dateMatch[1])
+  return Number.isNaN(parsed) ? null : parsed
 }
 
-/** Parses relative dates ("5d ago", "2mo ago", "13 years ago") into days. */
-export function parseAgoDays(raw: string | null | undefined): number | null {
-  if (!raw) return null
-  const m = AGO_REGEX.exec(raw)
-  if (!m) return null
-  const n = Number.parseInt(m[1], 10)
-  const unit = m[2].toLowerCase()
-  return n * (AGO_DAYS_MULTIPLIER[unit] ?? 1)
+/** Shared live/premiere/past-stream detection across search/channel/video models. */
+export function detectStreamFlags(opts: {
+  isLive?: boolean
+  isPremiere?: boolean
+  textCandidates?: (string | null | undefined)[]
+  badges?: unknown[]
+  hasStartTimestamp?: boolean
+}): { isLive: boolean; isPremiere: boolean; isStreamed: boolean } {
+  const isLive = Boolean(opts.isLive)
+  const texts = (opts.textCandidates ?? []).filter((s): s is string => Boolean(s))
+  const badgeLabels = (opts.badges ?? []).map((b: any) =>
+    typeof b === 'string' ? b : safeText(b?.label ?? b?.text ?? b)
+  )
+  const isPremiere = Boolean(
+    opts.isPremiere ||
+      badgeLabels.some((label) => /premiere/i.test(label)) ||
+      texts.some((t) => /premiered?/i.test(t))
+  )
+  const isStreamed = Boolean(
+    !isLive &&
+      (opts.hasStartTimestamp ||
+        badgeLabels.some((label) => /streamed/i.test(label)) ||
+        texts.some((t) => /streamed/i.test(t)))
+  )
+  return { isLive, isPremiere, isStreamed }
 }
+
+export { parseAgoDays }
 
 /** Some thumbnails come protocol-relative ("//yt3.ggpht.com/…"); make them absolute. */
 export function absUrl(url: string | null | undefined): string {
@@ -121,7 +133,7 @@ export function badgeTexts(overlays: unknown[] | undefined): string[] {
     if (Array.isArray(badges)) {
       for (const badge of badges) {
         // Badges can be plain strings or { text } objects depending on view.
-        const t = typeof badge === 'string' ? badge : text((badge as { text?: TextLike })?.text)
+        const t = typeof badge === 'string' ? badge : safeText((badge as { text?: TextLike })?.text)
         if (t) out.push(t)
       }
     }
@@ -314,16 +326,7 @@ export function splitReleaseByline(raw: string | null | undefined): {
 
 export function parseTimestampToSeconds(str: string): number {
   if (!str) return 0
-  const parts = str.trim().split(':').map((p) => parseInt(p, 10))
-  if (parts.some((p) => isNaN(p))) return 0
-  if (parts.length === 3) {
-    return parts[0] * 3600 + parts[1] * 60 + parts[2]
-  } else if (parts.length === 2) {
-    return parts[0] * 60 + parts[1]
-  } else if (parts.length === 1) {
-    return parts[0]
-  }
-  return 0
+  return parseClockParts(str) ?? 0
 }
 
 export function parseDescriptionChapters(desc: string, duration: number): Chapter[] {

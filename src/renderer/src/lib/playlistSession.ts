@@ -4,9 +4,26 @@ export interface PlaylistSessionState {
   volume: number | null
   captionsEnabled: boolean | null
   fullscreen: boolean | null
+  shuffledIds: string[] | null
 }
 
 let activeSession: PlaylistSessionState | null = null
+
+export function shuffleIds(ids: string[], anchorFirstId?: string): string[] {
+  const rest = anchorFirstId ? ids.filter((id) => id !== anchorFirstId) : [...ids]
+  for (let i = rest.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    const tmp = rest[i]
+    rest[i] = rest[j]
+    rest[j] = tmp
+  }
+  return anchorFirstId && ids.includes(anchorFirstId) ? [anchorFirstId, ...rest] : rest
+}
+
+export function peekPlaylistSession(listId: string | null): PlaylistSessionState | null {
+  if (!listId || !activeSession || activeSession.playlistId !== listId) return null
+  return activeSession
+}
 
 /**
  * Returns the active playlist session if listId matches, or initializes a new session.
@@ -30,11 +47,24 @@ export function getPlaylistSession(listId: string | null): PlaylistSessionState 
       speed: null,
       volume: null,
       captionsEnabled: null,
-      fullscreen: typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
+      fullscreen: typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false,
+      shuffledIds: null
     }
   }
 
   return activeSession
+}
+
+export function setPlaylistShuffledIds(listId: string, shuffledIds: string[] | null): void {
+  const session = getPlaylistSession(listId)
+  if (session && session.playlistId === listId) {
+    session.shuffledIds = shuffledIds
+  }
+}
+
+export function getPlaylistShuffledIds(listId: string | null): string[] | null {
+  if (!listId || !activeSession || activeSession.playlistId !== listId) return null
+  return activeSession.shuffledIds
 }
 
 /**

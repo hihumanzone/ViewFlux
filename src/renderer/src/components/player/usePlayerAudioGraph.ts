@@ -93,7 +93,7 @@ export function usePlayerAudioGraph({
         video.playbackRate = baseRate
       }
     }
-  }, [])
+  }, [videoRef])
 
   const endBoost = useCallback(() => {
     const wasBoosting = boostRef.current
@@ -103,7 +103,7 @@ export function usePlayerAudioGraph({
     if (video && wasBoosting && Math.abs(video.playbackRate - baseRate) > 0.01) {
       video.playbackRate = baseRate
     }
-  }, [])
+  }, [videoRef])
 
   // Listen to seeking, waiting, stalling, and pausing to immediately flush the skipper
   // delay line and restore normal playback rate so no stale pops or jumps occur.
@@ -259,20 +259,66 @@ export function usePlayerAudioGraph({
     [initAudioGraph, onOsd, onVolumeChange, videoRef]
   )
 
+  useEffect(() => {
+    return () => {
+      boostRef.current = false
+      if (skipperRef.current) {
+        skipperRef.current.dispose()
+        skipperRef.current = null
+      }
+      if (sourceNodeRef.current) {
+        try {
+          sourceNodeRef.current.disconnect()
+        } catch {
+          /* ignore */
+        }
+        sourceNodeRef.current = null
+      }
+      if (gainNodeRef.current) {
+        try {
+          gainNodeRef.current.disconnect()
+        } catch {
+          /* ignore */
+        }
+        gainNodeRef.current = null
+      }
+      if (limiterRef.current) {
+        try {
+          limiterRef.current.disconnect()
+        } catch {
+          /* ignore */
+        }
+        limiterRef.current = null
+      }
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => undefined)
+        audioCtxRef.current = null
+      }
+    }
+  }, [])
+
   const toggleMute = useCallback(() => {
     const nextMuted = !muted
+    const restoredVolume = volume > 0 ? volume : 1
     setMuted(nextMuted)
+    if (!nextMuted && volume === 0) {
+      setVolume(restoredVolume)
+      onVolumeChange?.(restoredVolume)
+    }
     initAudioGraph()
     if (gainNodeRef.current && audioCtxRef.current) {
       gainNodeRef.current.gain.setValueAtTime(
-        nextMuted ? 0 : (volume || 1),
+        nextMuted ? 0 : restoredVolume,
         audioCtxRef.current.currentTime
       )
     } else if (videoRef.current) {
       videoRef.current.muted = nextMuted
+      if (!nextMuted && videoRef.current.volume === 0) {
+        videoRef.current.volume = 1
+      }
     }
-    onOsd?.(nextMuted ? 'Muted' : `${Math.round((volume || 1) * 100)}%`, nextMuted ? 'volumeOff' : 'volume')
-  }, [muted, volume, initAudioGraph, onOsd, videoRef])
+    onOsd?.(nextMuted ? 'Muted' : `${Math.round(restoredVolume * 100)}%`, nextMuted ? 'volumeOff' : 'volume')
+  }, [muted, volume, initAudioGraph, onOsd, onVolumeChange, videoRef])
 
   // Speed control
   const changeRate = useCallback(

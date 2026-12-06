@@ -16,6 +16,7 @@ export interface PlayerHandle {
   play: () => void
   pause: () => void
   seekBy: (delta: number) => void
+  getCurrentTime: () => number
   /** Jump to the next chapter. */
   nextChapter: () => void
   /** Jump to the start of the current (or the previous) chapter. */
@@ -236,7 +237,18 @@ export type VariantTrack = ReturnType<shaka.Player['getVariantTracks']>[number]
 export type TextTrack = ReturnType<shaka.Player['getTextTracks']>[number]
 export type AudioTrack = ReturnType<shaka.Player['getAudioTracks']>[number]
 
-export type MenuKind = 'quality' | 'captions' | 'audio' | 'settings' | 'more'
+export type MenuKind = 'quality' | 'captions' | 'audio' | 'settings' | 'more' | 'chapters'
+
+export interface StreamStatsSnapshot {
+  mode: 'DASH' | 'Progressive Fallback' | 'Unknown'
+  resolution: string | null
+  videoCodec: string | null
+  audioCodec: string | null
+  estimatedBandwidthKbps: number | null
+  bufferedAheadSec: number
+  droppedFrames: number
+  decodedFrames: number
+}
 
 export interface OsdState {
   id: number

@@ -7,7 +7,7 @@ import { formatCount, formatDuration, formatVideoPublished, safeText } from '../
 import { useChannelAvatar } from '../lib/useChannelAvatar'
 import { useBrokenImage } from '../lib/useBrokenImage'
 import { activationProps } from '../lib/keyboard'
-import { useApp } from '../state/AppContext'
+import { useVideoHistoryEntry } from '../state/AppContext'
 import type { VideoSummary } from '../../../shared/types'
 
 export const VideoCard = memo(function VideoCard({
@@ -21,16 +21,20 @@ export const VideoCard = memo(function VideoCard({
   /** Destination route or URL. If omitted, defaults to `#/watch/${video.videoId}` */
   to?: string
 }): React.JSX.Element {
-  const { getHistoryProgress } = useApp()
+  const historyEntry = useVideoHistoryEntry(progress != null && progress > 0 ? null : video.videoId)
   // Music results carry the channel id but no picture, so resolve it lazily.
   const avatar = useChannelAvatar(video.authorId ?? null, video.authorAvatar)
   const { broken: avatarBroken, onError: onAvatarError } = useBrokenImage(avatar)
+  const { broken: thumbBroken, onError: onThumbError } = useBrokenImage(video.thumbnail)
   const open = (): void => navigate(to ?? `#/watch/${video.videoId}`)
 
-  const effectiveProgress =
-    progress != null && progress > 0
-      ? progress
-      : getHistoryProgress(video.videoId, video.duration)
+  const effectiveProgress = (() => {
+    if (progress != null && progress > 0) return progress
+    if (!historyEntry || historyEntry.position <= 0) return 0
+    const dur = historyEntry.duration || video.duration
+    if (!dur || dur <= 0) return 0
+    return Math.min(1, Math.max(0, historyEntry.position / dur))
+  })()
 
   const isPrem = Boolean(video.isPremiere || /premiere/i.test(video.published ?? ''))
   const isStream = Boolean(video.isStreamed || /streamed/i.test(video.published ?? ''))
@@ -56,7 +60,19 @@ export const VideoCard = memo(function VideoCard({
       {...activationProps(open)}
     >
       <div className="video-card__thumb-wrap">
-        <img className="video-card__thumb" src={video.thumbnail} alt="" loading="lazy" />
+        {video.thumbnail && !thumbBroken ? (
+          <img
+            className="video-card__thumb"
+            src={video.thumbnail}
+            alt=""
+            loading="lazy"
+            onError={onThumbError}
+          />
+        ) : (
+          <div className="video-card__thumb video-card__thumb--fallback" aria-hidden="true">
+            <Icon name={video.isMusicTrack ? 'music_note' : 'play'} size={28} />
+          </div>
+        )}
         {isEndedPremiere ? (
           <div className="video-card__top-badge">
             <span className="badge badge--premiered">Premiered</span>

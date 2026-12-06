@@ -11,6 +11,7 @@ import { useEffect, useState } from 'react'
 
 /** id -> url, or `null` for "this channel has no picture" (cached to avoid re-asking). */
 const cache = new Map<string, string | null>()
+const MAX_AVATAR_CACHE = 500
 
 /** Ids already queued or resolved, so N rows of one channel only ask once. */
 const requested = new Set<string>()
@@ -20,6 +21,17 @@ let batch: string[] = []
 
 let scheduled = false
 const channelListeners = new Map<string, Set<(url: string | null) => void>>()
+
+function setCachedAvatar(id: string, url: string | null): void {
+  if (cache.has(id)) cache.delete(id)
+  cache.set(id, url)
+  while (cache.size > MAX_AVATAR_CACHE) {
+    const oldest = cache.keys().next().value
+    if (!oldest) break
+    cache.delete(oldest)
+    requested.delete(oldest)
+  }
+}
 
 function publish(resolvedMap: Record<string, string | null>): void {
   for (const [id, url] of Object.entries(resolvedMap)) {
@@ -38,7 +50,7 @@ function flush(): void {
   void window.api
     .getChannelAvatars(ids)
     .then((resolved) => {
-      for (const id of ids) cache.set(id, resolved[id] ?? null)
+      for (const id of ids) setCachedAvatar(id, resolved[id] ?? null)
       publish(resolved)
     })
     .catch(() => {

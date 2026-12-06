@@ -69,16 +69,19 @@ export class ManifestService {
 
     for (const client of clientsToTry) {
       try {
+        const cachedInfo = !force && client === CLIENT ? this.videoService.getCachedBasicInfo(videoId) : null
         emitPlayerDebugLog({
           level: 'debug',
           subsystem: 'MANIFEST',
-          action: 'CLIENT_ATTEMPT',
-          message: `Querying Innertube basicInfo with client=${client}`,
+          action: cachedInfo ? 'CLIENT_CACHE_REUSE' : 'CLIENT_ATTEMPT',
+          message: cachedInfo
+            ? `Reusing warm VideoService info for client=${client}`
+            : `Querying Innertube basicInfo with client=${client}`,
           trigger: 'ManifestService client loop',
-          data: { videoId, client }
+          data: { videoId, client, reusedWarmInfo: Boolean(cachedInfo) }
         })
 
-        const info = await yt.getBasicInfo(videoId, { client, po_token: poToken })
+        const info = cachedInfo ?? (await yt.getBasicInfo(videoId, { client, po_token: poToken }))
         if (info.playability_status?.status !== 'OK' || !info.streaming_data) {
           emitPlayerDebugLog({
             level: 'warn',
@@ -103,8 +106,8 @@ export class ManifestService {
 
         if (isLive) {
           const xml =
-            (providedManifest ? await this.fetchLiveManifest(providedManifest, poToken) : null) ??
-            (await this.liveFallbackManifest(videoId, poToken))
+            (providedManifest ? await this.fetchLiveManifest(providedManifest, poToken, videoId) : null) ??
+            (await this.liveFallbackManifest(videoId, poToken, [client]))
           if (xml) {
             emitPlayerDebugLog({
               level: 'info',
@@ -156,7 +159,7 @@ export class ManifestService {
           const xml =
             (providedManifest
               ? await this.fetchLiveManifest(providedManifest, poToken, videoId)
-              : null) ?? (await this.liveFallbackManifest(videoId, poToken))
+              : null) ?? (await this.liveFallbackManifest(videoId, poToken, [client]))
           if (xml) {
             this.manifestCache.set(videoId, { xml, fetchedAt: Date.now(), ttl: LIVE_TTL_MS })
             pruneMap(this.manifestCache, 30)
@@ -187,9 +190,14 @@ export class ManifestService {
     return null
   }
 
-  private async liveFallbackManifest(videoId: string, poToken?: string): Promise<string | null> {
+  private async liveFallbackManifest(
+    videoId: string,
+    poToken?: string,
+    triedClients: readonly string[] = []
+  ): Promise<string | null> {
     const yt = await getClient()
     for (const client of ['VISIONOS', 'ANDROID', 'ANDROID_VR'] as const) {
+      if (triedClients.includes(client)) continue
       try {
         const info = await yt.getBasicInfo(videoId, { client, po_token: poToken })
         if (info.playability_status?.status !== 'OK' || !info.streaming_data) continue
@@ -240,7 +248,8 @@ export class ManifestService {
           'User-Agent': USER_AGENT,
           Referer: REFERER,
           Origin: ORIGIN
-        }
+        },
+        signal: AbortSignal.timeout(10_000)
       })
       if (!res.ok) return null
       const body = await res.text()

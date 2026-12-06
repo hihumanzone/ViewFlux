@@ -29,14 +29,35 @@ export class PoTokenService {
   private lastError: string | null = null
 
   setOptions(options: Partial<PoTokenOptions>): void {
-    if (options.mode !== undefined) this.mode = options.mode
-    if (options.externalUrl !== undefined && options.externalUrl !== this.externalUrl) {
-      this.externalUrl = options.externalUrl
+    const nextMode = options.mode ?? this.mode
+    const nextExternalUrl = options.externalUrl ?? this.externalUrl
+    const nextManualToken = options.manualToken !== undefined ? options.manualToken.trim() : this.manualToken
+    const nextManualVisitor =
+      options.manualVisitorData !== undefined ? options.manualVisitorData.trim() : this.manualVisitorData
+
+    const changed =
+      nextMode !== this.mode ||
+      nextExternalUrl !== this.externalUrl ||
+      nextManualToken !== this.manualToken ||
+      nextManualVisitor !== this.manualVisitorData
+
+    this.mode = nextMode
+    if (nextExternalUrl !== this.externalUrl) {
+      this.externalUrl = nextExternalUrl
       this.externalProvider = new ExternalPoProvider(this.externalUrl)
     }
-    if (options.manualToken !== undefined) this.manualToken = options.manualToken.trim()
-    if (options.manualVisitorData !== undefined) {
-      this.manualVisitorData = options.manualVisitorData.trim()
+    this.manualToken = nextManualToken
+    this.manualVisitorData = nextManualVisitor
+
+    if (changed) {
+      this.tokenCache.clear()
+      this.lastError = null
+    }
+
+    if (this.mode !== 'auto') {
+      this.electronMinter.destroy()
+    } else if (this.challengeFetcher && !this.electronMinter.isHealthy) {
+      void this.electronMinter.initialize(this.challengeFetcher).catch(() => {})
     }
   }
 
@@ -152,7 +173,14 @@ export class PoTokenService {
    */
   async getSessionToken(): Promise<string | null> {
     if (this.mode === 'disabled') return null
-    if (this.manualToken) return this.manualToken
+    if (this.mode === 'manual') {
+      return this.manualToken || createColdStartToken('VIEWFLUX_SESSION')
+    }
+
+    if (this.mode === 'external') {
+      const extToken = await this.externalProvider.getPoToken('VIEWFLUX_SESSION')
+      if (extToken) return extToken
+    }
 
     // When the BotGuard VM is healthy, mint an authentic session token (unbound)
     if (this.mode === 'auto' && this.electronMinter.isHealthy) {
@@ -168,7 +196,7 @@ export class PoTokenService {
   }
 
   getVisitorData(): string | null {
-    return this.manualVisitorData || null
+    return this.mode === 'disabled' ? null : this.manualVisitorData || null
   }
 
   /**

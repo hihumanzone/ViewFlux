@@ -1,5 +1,5 @@
 import { useCallback } from 'react'
-import { useApp } from '../state/AppContext'
+import { useFeedback } from '../state/AppContext'
 
 /**
  * Copying a link is the app's only external-URL action — there is deliberately
@@ -7,7 +7,10 @@ import { useApp } from '../state/AppContext'
  * knows YouTube's URL shapes.
  */
 
-export function videoUrl(id: string): string {
+export function videoUrl(id: string, timeSeconds?: number | null): string {
+  if (timeSeconds != null && Number.isFinite(timeSeconds) && timeSeconds >= 1) {
+    return `https://youtu.be/${id}?t=${Math.floor(timeSeconds)}`
+  }
   return `https://youtu.be/${id}`
 }
 
@@ -26,7 +29,7 @@ export function channelUrl(id: string): string {
  * like an unresponsive app.
  */
 export function useOpenExternal(): (url: string) => void {
-  const { toast } = useApp()
+  const { toast } = useFeedback()
   return useCallback(
     (url: string) => {
       void window.api
@@ -42,7 +45,7 @@ export function useOpenExternal(): (url: string) => void {
  * url so callers can chain it off a menu item's `onSelect`.
  */
 export function useCopyLink(): (url: string, message?: string) => void {
-  const { toast } = useApp()
+  const { toast } = useFeedback()
   return useCallback(
     (url: string, message = 'Link copied to clipboard') => {
       // The async clipboard API rejects when the document is not focused, which

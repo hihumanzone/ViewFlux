@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Dialog } from './Dialog'
 import { Icon } from './Icons'
-import { useApp } from '../state/AppContext'
+import { useFeedback, usePlaylists } from '../state/AppContext'
 import type { Playlist, PlaylistVideo } from '../../../shared/types'
 
 /**
@@ -11,12 +11,15 @@ import type { Playlist, PlaylistVideo } from '../../../shared/types'
  */
 export function AddToPlaylistDialog({
   video,
+  open = true,
   onClose
 }: {
   video: PlaylistVideo
+  open?: boolean
   onClose: () => void
 }): React.JSX.Element {
-  const { playlists, refreshPlaylists, toast } = useApp()
+  const { playlists, refreshPlaylists } = usePlaylists()
+  const { toast } = useFeedback()
   const [newName, setNewName] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -38,6 +41,8 @@ export function AddToPlaylistDialog({
         toast(`Added to “${playlist.name}”`)
       }
       await refreshPlaylists()
+    } catch {
+      toast('Could not update playlist', { timeout: 5000 })
     } finally {
       setBusy(false)
     }
@@ -48,18 +53,19 @@ export function AddToPlaylistDialog({
     if (!name || busy) return
     setBusy(true)
     try {
-      const created = await window.api.createPlaylist(name)
-      await window.api.addToPlaylist(created.id, video)
+      const created = await window.api.createPlaylistWithVideos(name, [video])
       await refreshPlaylists()
       setNewName('')
       toast(`Added to “${created.name}”`)
+    } catch {
+      toast('Could not create playlist', { timeout: 5000 })
     } finally {
       setBusy(false)
     }
   }
 
   return (
-    <Dialog title="Add to playlist" onClose={onClose} initialFocus="auto">
+    <Dialog title="Add to playlist" open={open} onClose={onClose} initialFocus="auto">
       <p className="modal__message modal__message--tight">{video.title}</p>
 
       {localPlaylists.length > 0 && (

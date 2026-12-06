@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { hasOpenDismissableLayer } from '../lib/keyboard'
+import { usePresence } from '../lib/usePresence'
 
 /** Selector for the controls a Tab key should cycle through inside a dialog. */
 const FOCUSABLE =
@@ -45,27 +46,42 @@ const FOCUSABLE =
  */
 export function Dialog({
   title,
+  open = true,
   onClose,
   children,
   className,
   initialFocus
 }: {
   title: string
+  open?: boolean
   onClose: () => void
   children: React.ReactNode
   className?: string
   initialFocus?: 'panel' | 'auto'
-}): React.JSX.Element {
+}): React.JSX.Element | null {
   const titleId = useId()
   const panelRef = useRef<HTMLDivElement>(null)
+  const presence = usePresence(open, 200)
 
   useEffect(() => {
-    if (initialFocus === 'auto') return
-    panelRef.current?.focus()
-  }, [initialFocus])
+    if (!open) return
+    const previouslyFocused = document.activeElement as HTMLElement | null
+    if (initialFocus !== 'auto') {
+      panelRef.current?.focus()
+    }
+    return () => {
+      if (previouslyFocused && document.contains(previouslyFocused)) {
+        const panel = panelRef.current
+        const active = document.activeElement
+        if (!active || active === document.body || panel?.contains(active)) {
+          previouslyFocused.focus()
+        }
+      }
+    }
+  }, [open, initialFocus])
 
   useEffect(() => {
-    if (!onClose) return
+    if (!open || !onClose) return
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
         // A menu opened from inside this dialog owns the key. Our capture-phase
@@ -110,19 +126,22 @@ export function Dialog({
     // are also listening on the window.
     window.addEventListener('keydown', onKeyDown, { capture: true })
     return () => window.removeEventListener('keydown', onKeyDown, { capture: true })
-  }, [onClose])
+  }, [open, onClose])
+
+  if (!presence.mounted) return null
 
   const shell = (
     <div
       className="modal-backdrop"
       role="presentation"
+      data-state={presence.state}
       onClick={(event) => {
         // React portals still bubble events along the React tree, so without this
         // a scrim click would also reach the clickable card that renders this
         // dialog (search-result `ChannelCard` navigates to the channel) and open
         // the page behind the dialog the user just dismissed.
         event.stopPropagation()
-        onClose()
+        if (open) onClose()
       }}
     >
       <div
@@ -131,7 +150,9 @@ export function Dialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        data-state={presence.state}
         tabIndex={-1}
+        onAnimationEnd={presence.onAnimationEnd}
         onClick={(event) => event.stopPropagation()}
       >
         <h2 className="modal__title" id={titleId}>

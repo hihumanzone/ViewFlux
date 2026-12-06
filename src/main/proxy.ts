@@ -1,10 +1,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { Readable, Transform } from 'node:stream'
-import { session } from 'electron'
 import { isAudioItagUrl } from '../shared/media'
+import type { PlaybackLogEntry } from '../shared/types'
 import { ORIGIN, REFERER, USER_AGENT } from './http'
-import { emitPlayerDebugLog } from './debugLogger'
-import { poTokenService } from './youtube/pot'
 
 const ALLOWED_HOST_SUFFIXES = [
   'googlevideo.com',
@@ -107,7 +105,7 @@ async function* replay(sniffed: Sniffed): AsyncGenerator<Buffer> {
  * Slices an upstream stream to the requested byte range [start, end] when
  * upstream returns 200 OK (the full file) instead of honoring 206 Partial Content.
  */
-function createRangeSliceStream(start: number, end?: number): Transform {
+export function createRangeSliceStream(start: number, end?: number): Transform {
   let bytesSeen = 0
   let ended = false
   return new Transform({
@@ -145,9 +143,27 @@ function createRangeSliceStream(start: number, end?: number): Transform {
   })
 }
 
+export type ProxyDebugLogEntry = Omit<PlaybackLogEntry, 'id' | 'timestamp' | 'isoTime'>
+
 export interface MediaProxyOptions {
   /** Returns a DASH manifest (already rewritten to proxy URLs) for a video. */
   getManifest: (videoId: string, force?: boolean) => Promise<string | null>
+  getPoToken?: (videoId: string) => Promise<string | null>
+  invalidatePoToken?: (videoId: string) => void
+  getVisitorData?: () => string | null
+  getCookies?: () => Promise<string | null>
+  onDebugLog?: (entry: ProxyDebugLogEntry) => void
+}
+
+function attachCloseCleanup(req: IncomingMessage, res: ServerResponse, cleanup: () => void): void {
+  let cleaned = false
+  const run = (): void => {
+    if (cleaned) return
+    cleaned = true
+    cleanup()
+  }
+  req.once('close', run)
+  res.once('close', run)
 }
 
 /**
@@ -157,10 +173,13 @@ export interface MediaProxyOptions {
  *  3. Only allow-listed YouTube domains can be requested, so the proxy can't be abused.
  */
 export class MediaProxy {
+  private readonly options: MediaProxyOptions
   private server: Server | null = null
   private port = 0
 
-  constructor(private readonly options: MediaProxyOptions) {}
+  constructor(options: MediaProxyOptions) {
+    this.options = options
+  }
 
   get baseUrl(): string {
     return `http://127.0.0.1:${this.port}`
@@ -229,6 +248,10 @@ export class MediaProxy {
     res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Date, ETag')
   }
 
+  private debugLog(entry: ProxyDebugLogEntry): void {
+    this.options.onDebugLog?.(entry)
+  }
+
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     this.setCors(res)
 
@@ -238,7 +261,14 @@ export class MediaProxy {
       return
     }
 
-    const url = new URL(req.url ?? '/', this.baseUrl)
+    let url: URL
+    try {
+      url = new URL(req.url ?? '/', this.baseUrl)
+    } catch {
+      res.writeHead(400)
+      res.end('invalid request url')
+      return
+    }
 
     if (url.pathname === '/manifest') {
       const videoId = url.searchParams.get('id')
@@ -324,7 +354,7 @@ export class MediaProxy {
     const requestedRange = (req.headers.range as string) ?? 'full'
     const canonicalVideoId = url.searchParams.get('v') || target.searchParams.get('id') || 'VIEWFLUX_MEDIA'
 
-    emitPlayerDebugLog({
+    this.debugLog({
       level: 'debug',
       subsystem: 'PROXY',
       action: 'PROXY_MEDIA_REQUEST',
@@ -341,16 +371,20 @@ export class MediaProxy {
 
     const controller = new AbortController()
     let clientClosed = false
-    req.on('close', () => {
+    req.once('close', () => {
       clientClosed = true
       controller.abort()
     })
 
     let currentTarget = target
     // Ensure googlevideo requests carry a PO token if one is available
-    if (currentTarget.hostname.endsWith('googlevideo.com') && !currentTarget.searchParams.has('pot')) {
+    if (
+      currentTarget.hostname.endsWith('googlevideo.com') &&
+      !currentTarget.searchParams.has('pot') &&
+      this.options.getPoToken
+    ) {
       try {
-        const token = await poTokenService.getTokenForVideo(canonicalVideoId)
+        const token = await this.options.getPoToken(canonicalVideoId)
         if (token) {
           const nextUrl = new URL(currentTarget.toString())
           nextUrl.searchParams.set('pot', token)
@@ -396,8 +430,8 @@ export class MediaProxy {
         }
 
         // Automatic 403 Forbidden recovery: Invalidate expired token and retry with freshly minted PO token
-        if (resp.status === 403 && attempt === 0 && !clientClosed) {
-          emitPlayerDebugLog({
+        if (resp.status === 403 && attempt === 0 && !clientClosed && this.options.getPoToken) {
+          this.debugLog({
             level: 'warn',
             subsystem: 'PROXY',
             action: 'UPSTREAM_403_RECOVERY',
@@ -405,8 +439,8 @@ export class MediaProxy {
             trigger: 'GVS 403 Forbidden',
             nextStep: 'Invalidating token and attempting fresh request'
           })
-          poTokenService.invalidateToken(canonicalVideoId)
-          const freshToken = await poTokenService.getTokenForVideo(canonicalVideoId)
+          this.options.invalidatePoToken?.(canonicalVideoId)
+          const freshToken = await this.options.getPoToken(canonicalVideoId)
           if (freshToken) {
             const nextUrl = new URL(currentTarget.toString())
             nextUrl.searchParams.set('pot', freshToken)
@@ -437,7 +471,7 @@ export class MediaProxy {
     }
 
     if (!upstream) {
-      emitPlayerDebugLog({
+      this.debugLog({
         level: 'error',
         subsystem: 'PROXY',
         action: 'UPSTREAM_FETCH_FAILED',
@@ -455,7 +489,7 @@ export class MediaProxy {
     }
 
     const isErr = upstream.status >= 400
-    emitPlayerDebugLog({
+    this.debugLog({
       level: isErr ? 'warn' : 'debug',
       subsystem: 'PROXY',
       action: isErr ? 'UPSTREAM_HTTP_ERROR' : 'UPSTREAM_RESPONSE',
@@ -629,7 +663,7 @@ export class MediaProxy {
     const resetIdleTimer = (): void => {
       if (idleTimer) clearTimeout(idleTimer)
       idleTimer = setTimeout(() => {
-        emitPlayerDebugLog({
+        this.debugLog({
           level: 'error',
           subsystem: 'PROXY',
           action: 'STREAM_IDLE_TIMEOUT',
@@ -670,21 +704,17 @@ export class MediaProxy {
         stream.destroy()
       })
       stream.pipe(sliceStream).pipe(res)
-      const onStreamClose = (): void => {
+      attachCloseCleanup(req, res, () => {
         clearIdleTimer()
         stream.destroy()
         sliceStream.destroy()
-      }
-      req.on('close', onStreamClose)
-      res.on('close', onStreamClose)
+      })
     } else {
       stream.pipe(res)
-      const onStreamClose = (): void => {
+      attachCloseCleanup(req, res, () => {
         clearIdleTimer()
         stream.destroy()
-      }
-      req.on('close', onStreamClose)
-      res.on('close', onStreamClose)
+      })
     }
   }
 
@@ -739,16 +769,16 @@ export class MediaProxy {
         'Accept-Encoding': 'identity'
       }
 
-      const visitorData = poTokenService.getVisitorData()
+      const visitorData = this.options.getVisitorData?.()
       if (visitorData) {
         headers['X-Goog-Visitor-Id'] = visitorData
       }
 
-      if (typeof session !== 'undefined' && session.defaultSession) {
+      if (this.options.getCookies) {
         try {
-          const cookies = await session.defaultSession.cookies.get({ domain: '.youtube.com' })
-          if (cookies.length > 0) {
-            headers['Cookie'] = cookies.map((c) => `${c.name}=${c.value}`).join('; ')
+          const cookieHeader = await this.options.getCookies()
+          if (cookieHeader) {
+            headers['Cookie'] = cookieHeader
           }
         } catch {
           /* ignore cookie lookup failure */
@@ -757,7 +787,8 @@ export class MediaProxy {
 
       const upstream = await fetch(target, {
         headers,
-        redirect: 'follow'
+        redirect: 'follow',
+        signal: AbortSignal.timeout(10_000)
       })
       if (!upstream.ok) {
         res.writeHead(404)
@@ -795,17 +826,74 @@ interface CaptionJson {
 
 const captionTranslationCache = new Map<string, string>()
 const MAX_TRANSLATION_CACHE_SIZE = 200
+const MAX_TRANSLATION_CACHE_CHARS = 8 * 1024 * 1024
+let captionTranslationCacheChars = 0
 
 function getCachedTranslation(key: string): string | undefined {
-  return captionTranslationCache.get(key)
+  const hit = captionTranslationCache.get(key)
+  if (hit !== undefined) {
+    // Refresh recency for true LRU eviction
+    captionTranslationCache.delete(key)
+    captionTranslationCache.set(key, hit)
+  }
+  return hit
 }
 
 function setCachedTranslation(key: string, vtt: string): void {
-  if (captionTranslationCache.size >= MAX_TRANSLATION_CACHE_SIZE) {
-    const firstKey = captionTranslationCache.keys().next().value
-    if (firstKey) captionTranslationCache.delete(firstKey)
+  const existing = captionTranslationCache.get(key)
+  if (existing !== undefined) {
+    captionTranslationCacheChars -= existing.length
+    captionTranslationCache.delete(key)
+  }
+  while (
+    captionTranslationCache.size > 0 &&
+    (captionTranslationCache.size >= MAX_TRANSLATION_CACHE_SIZE ||
+      captionTranslationCacheChars + vtt.length > MAX_TRANSLATION_CACHE_CHARS)
+  ) {
+    const oldestKey = captionTranslationCache.keys().next().value
+    if (!oldestKey) break
+    const oldestVal = captionTranslationCache.get(oldestKey)
+    captionTranslationCacheChars -= oldestVal?.length ?? 0
+    captionTranslationCache.delete(oldestKey)
   }
   captionTranslationCache.set(key, vtt)
+  captionTranslationCacheChars += vtt.length
+}
+
+async function fetchTranslatedBatch(combined: string, targetLang: string): Promise<string[]> {
+  const encodedTarget = encodeURIComponent(targetLang)
+  const encodedQuery = encodeURIComponent(combined)
+  const urls = [
+    `https://translate.googleapis.com/translate_a/single?client=dict-chrome-ex&sl=auto&tl=${encodedTarget}&dt=t&q=${encodedQuery}`,
+    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodedTarget}&dt=t&q=${encodedQuery}`
+  ]
+
+  let resp: Response | null = null
+  for (const endpoint of urls) {
+    const attempt = await fetch(endpoint, {
+      headers: {
+        'User-Agent': USER_AGENT,
+        Accept: '*/*'
+      },
+      signal: AbortSignal.timeout(8_000)
+    })
+    if (attempt.ok) {
+      resp = attempt
+      break
+    }
+    resp = attempt
+  }
+
+  if (!resp || !resp.ok) {
+    throw new Error(`Translation returned status ${resp?.status ?? 'unknown'}`)
+  }
+
+  const data = (await resp.json()) as unknown
+  const rawSegments = Array.isArray(data) && Array.isArray(data[0]) ? data[0] : []
+  const translatedFull = rawSegments
+    .map((s) => (Array.isArray(s) ? String(s[0] ?? '') : ''))
+    .join('')
+  return translatedFull.split('\n')
 }
 
 /**
@@ -843,53 +931,27 @@ async function translateTextBatches(
     batches.push({ indices: currentIndices, batchTexts: currentTexts })
   }
 
-  for (const batch of batches) {
-    try {
-      const combined = batch.batchTexts.join('\n')
-      const translateUrl = `https://translate.googleapis.com/translate_a/single?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(
-        targetLang
-      )}&dt=t&q=${encodeURIComponent(combined)}`
-
-      let resp = await fetch(translateUrl, {
-        headers: {
-          'User-Agent': USER_AGENT,
-          Accept: '*/*'
-        }
-      })
-
-      if (!resp.ok) {
-        const fallbackUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(
-          targetLang
-        )}&dt=t&q=${encodeURIComponent(combined)}`
-        resp = await fetch(fallbackUrl, {
-          headers: {
-            'User-Agent': USER_AGENT,
-            Accept: '*/*'
+  let cursor = 0
+  const workerCount = Math.min(3, batches.length)
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < batches.length) {
+        const batch = batches[cursor++]
+        if (!batch) break
+        try {
+          const translatedLines = await fetchTranslatedBatch(batch.batchTexts.join('\n'), targetLang)
+          for (let j = 0; j < batch.indices.length; j++) {
+            results[batch.indices[j]] = (translatedLines[j] ?? batch.batchTexts[j]).trim()
           }
-        })
+        } catch (err) {
+          console.warn('[proxy] GTX batch translation failed, falling back to original texts:', err)
+          for (let j = 0; j < batch.indices.length; j++) {
+            results[batch.indices[j]] = batch.batchTexts[j]
+          }
+        }
       }
-
-      if (!resp.ok) {
-        throw new Error(`Translation returned status ${resp.status}`)
-      }
-
-      const data = (await resp.json()) as unknown
-      const rawSegments = Array.isArray(data) && Array.isArray(data[0]) ? data[0] : []
-      const translatedFull = rawSegments
-        .map((s) => (Array.isArray(s) ? String(s[0] ?? '') : ''))
-        .join('')
-      const translatedLines = translatedFull.split('\n')
-
-      for (let j = 0; j < batch.indices.length; j++) {
-        results[batch.indices[j]] = (translatedLines[j] ?? batch.batchTexts[j]).trim()
-      }
-    } catch (err) {
-      console.warn('[proxy] GTX batch translation failed, falling back to original texts:', err)
-      for (let j = 0; j < batch.indices.length; j++) {
-        results[batch.indices[j]] = batch.batchTexts[j]
-      }
-    }
-  }
+    })
+  )
 
   return results
 }
@@ -944,7 +1006,7 @@ function formatTimestamp(seconds: number): string {
   return `${pad(h)}:${pad(m)}:${pad(s)}.${pad(ms, 3)}`
 }
 
-function json3ToVtt(json: CaptionJson): string {
+export function json3ToVtt(json: CaptionJson): string {
   const lines: string[] = ['WEBVTT', '']
   for (const event of json.events ?? []) {
     if (event.tStartMs == null || !event.segs) continue

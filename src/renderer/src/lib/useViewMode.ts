@@ -1,10 +1,10 @@
 import { useCallback } from 'react'
-import { useApp } from '../state/AppContext'
+import { useSettings } from '../state/AppContext'
 
 export type ViewMode = 'grid' | 'list'
 
 export function useViewMode(sectionId: string): [ViewMode, (mode: ViewMode) => void] {
-  const { settings, saveSettings } = useApp()
+  const { settings, saveSettings } = useSettings()
   const currentMode: ViewMode =
     settings.viewModes?.[sectionId] ?? settings.defaultViewMode ?? 'grid'
 

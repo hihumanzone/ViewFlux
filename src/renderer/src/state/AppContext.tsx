@@ -6,8 +6,10 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode
 } from 'react'
+import { APP_VERSION } from '../../../shared/appInfo'
 import {
   DEFAULT_SETTINGS,
   type ChannelFolder,
@@ -21,12 +23,14 @@ import {
   type UpdaterStatus
 } from '../../../shared/types'
 import { Dialog } from '../components/Dialog'
+import { isReducedMotionActive, usePresenceValue } from '../lib/usePresence'
 
 interface ToastItem {
   id: number
   message: string
   actionLabel?: string
   onAction?: () => void
+  exiting?: boolean
 }
 
 interface ConfirmRequest {
@@ -36,23 +40,34 @@ interface ConfirmRequest {
   resolve: (value: boolean) => void
 }
 
-interface AppContextValue {
+export interface FeedbackContextValue {
+  toast: (
+    message: string,
+    options?: { actionLabel?: string; onAction?: () => void; timeout?: number }
+  ) => void
+  confirm: (message: string, options?: { confirmLabel?: string; danger?: boolean }) => Promise<boolean>
+}
+
+export interface SettingsContextValue {
   settings: Settings
-  playlists: Playlist[]
-  history: HistoryEntry[]
-  historyMap: ReadonlyMap<string, HistoryEntry>
-  searchHistory: SearchHistoryEntry[]
-  savedChannels: SavedChannel[]
-  channelFolders: ChannelFolder[]
-  loaded: boolean
-  /** Whether reduced motion is currently in effect (based on setting and OS preference). */
   isReducedMotion: boolean
-  /** Whether the host system prefers reduced motion. */
   systemPrefersReducedMotion: boolean
   saveSettings: (settings: Settings) => Promise<void>
+}
+
+export interface PlaylistsContextValue {
+  playlists: Playlist[]
   refreshPlaylists: () => Promise<void>
-  refreshHistory: () => Promise<void>
-  refreshSearchHistory: () => Promise<void>
+  saveYoutubePlaylist: (playlist: PlaylistSource) => Promise<void>
+  saveYoutubePlaylistSummary: (playlist: PlaylistSummary) => Promise<void>
+  isYoutubePlaylistSaved: (youtubeId: string) => boolean
+  removeYoutubePlaylist: (youtubeId: string) => Promise<void>
+  touchYoutubePlaylist: (playlist: Playlist) => void
+}
+
+export interface SavedChannelsContextValue {
+  savedChannels: SavedChannel[]
+  channelFolders: ChannelFolder[]
   refreshSavedChannels: () => Promise<void>
   refreshChannelFolders: () => Promise<void>
   saveChannel: (channel: SavedChannel) => Promise<void>
@@ -62,40 +77,71 @@ interface AppContextValue {
   createChannelFolder: (name: string) => Promise<ChannelFolder>
   renameChannelFolder: (id: string, name: string) => Promise<void>
   deleteChannelFolder: (id: string) => Promise<void>
+  isChannelSaved: (channelId: string) => boolean
+}
+
+export interface SearchHistoryContextValue {
+  searchHistory: SearchHistoryEntry[]
+  refreshSearchHistory: () => Promise<void>
   recordSearch: (query: string) => Promise<void>
   removeSearch: (query: string) => Promise<void>
   clearSearchHistory: () => Promise<void>
-  /** Updates playback position both in persistent storage and reactively in local state. */
+}
+
+export interface HistoryContextValue {
+  history: HistoryEntry[]
+  historyMap: ReadonlyMap<string, HistoryEntry>
+  refreshHistory: () => Promise<void>
   updateHistoryPosition: (videoId: string, position: number, duration?: number) => void
-  /** Returns 0-1 playback progress for a video, or 0 if unplayed / completed */
   getHistoryProgress: (videoId: string, fallbackDuration?: number | null) => number
-  /** Returns the full HistoryEntry if watched, otherwise undefined. Fast O(1) lookup. */
   getHistoryEntry: (videoId: string) => HistoryEntry | undefined
-  /** True when this channel is bookmarked in saved channels. */
-  isChannelSaved: (channelId: string) => boolean
-  /** Bookmarks a real YouTube playlist so it shows up in the app's playlists. */
-  saveYoutubePlaylist: (playlist: PlaylistSource) => Promise<void>
-  /** Bookmarks a remote playlist described by a summary card. */
-  saveYoutubePlaylistSummary: (playlist: PlaylistSummary) => Promise<void>
-  /** True when this YouTube playlist is already bookmarked. */
-  isYoutubePlaylistSaved: (youtubeId: string) => boolean
-  /** Removes a bookmarked YouTube playlist by its YouTube id. */
-  removeYoutubePlaylist: (youtubeId: string) => Promise<void>
-  /** Updates the cached metadata of a saved YouTube playlist. */
-  touchYoutubePlaylist: (playlist: Playlist) => void
-  exportData: () => Promise<string>
-  importData: (json: string) => Promise<{ success: boolean; error?: string; stats?: { playlists: number; savedChannels: number; history: number } }>
-  toast: (
-    message: string,
-    options?: { actionLabel?: string; onAction?: () => void; timeout?: number }
-  ) => void
-  confirm: (message: string, options?: { confirmLabel?: string; danger?: boolean }) => Promise<boolean>
+}
+
+export interface HistoryActionsContextValue {
+  refreshHistory: () => Promise<void>
+  updateHistoryPosition: (videoId: string, position: number, duration?: number) => void
+}
+
+export interface UpdaterContextValue {
   updaterStatus: UpdaterStatus
   checkForUpdates: () => Promise<UpdaterStatus>
   installUpdate: () => Promise<void>
 }
 
-const AppContext = createContext<AppContextValue | null>(null)
+export interface DataStatusContextValue {
+  loaded: boolean
+  exportData: () => Promise<string>
+  importData: (json: string) => Promise<{
+    success: boolean
+    error?: string
+    stats?: { playlists: number; savedChannels: number; history: number }
+  }>
+}
+
+export type AppContextValue = SettingsContextValue &
+  PlaylistsContextValue &
+  SavedChannelsContextValue &
+  SearchHistoryContextValue &
+  HistoryContextValue &
+  FeedbackContextValue &
+  UpdaterContextValue &
+  DataStatusContextValue
+
+interface HistorySubscriptionStore {
+  subscribe: (listener: () => void) => () => void
+  getEntry: (videoId: string) => HistoryEntry | undefined
+}
+
+const FeedbackContext = createContext<FeedbackContextValue | null>(null)
+const SettingsContext = createContext<SettingsContextValue | null>(null)
+const PlaylistsContext = createContext<PlaylistsContextValue | null>(null)
+const SavedChannelsContext = createContext<SavedChannelsContextValue | null>(null)
+const SearchHistoryContext = createContext<SearchHistoryContextValue | null>(null)
+const HistoryContext = createContext<HistoryContextValue | null>(null)
+const HistoryActionsContext = createContext<HistoryActionsContextValue | null>(null)
+const HistoryStoreContext = createContext<HistorySubscriptionStore | null>(null)
+const UpdaterContext = createContext<UpdaterContextValue | null>(null)
+const DataStatusContext = createContext<DataStatusContextValue | null>(null)
 
 /** Upper bound on simultaneously visible toasts; older ones are dropped. */
 const MAX_TOASTS = 5
@@ -110,33 +156,80 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
   const [loaded, setLoaded] = useState(false)
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null)
+
   const toastId = useRef(0)
-  // Pending auto-dismiss timers, so re-raising a toast restarts its timer.
   const toastTimers = useRef(new Map<number, number>())
-  // The newest toast, used to collapse repeats of the same message.
+  const toastExitTimers = useRef(new Map<number, number>())
   const lastToast = useRef<{ id: number; message: string } | null>(null)
-  // Mirrors `playlists` so callbacks can read the latest value without re-creating.
+  const confirmPresence = usePresenceValue(confirmRequest, 200)
   const playlistsRef = useRef<Playlist[]>([])
   playlistsRef.current = playlists
+  const settingsRef = useRef(settings)
+  settingsRef.current = settings
+  const pendingHistorySyncRef = useRef(false)
+
+  // External-store subscription backing per-video history selectors so cards only
+  // re-render when their *own* videoId's HistoryEntry changes.
+  const historyMapRef = useRef<Map<string, HistoryEntry>>(new Map())
+  const historyListenersRef = useRef<Set<() => void>>(new Set())
+
+  const historyMap = useMemo(() => {
+    const map = new Map<string, HistoryEntry>()
+    for (const h of history) {
+      map.set(h.videoId, h)
+    }
+    historyMapRef.current = map
+    return map
+  }, [history])
 
   useEffect(() => {
+    historyMapRef.current = historyMap
+    for (const listener of historyListenersRef.current) {
+      listener()
+    }
+  }, [historyMap])
+
+  const historySubscriptionStore = useMemo<HistorySubscriptionStore>(
+    () => ({
+      subscribe: (listener: () => void) => {
+        historyListenersRef.current.add(listener)
+        return () => {
+          historyListenersRef.current.delete(listener)
+        }
+      },
+      getEntry: (videoId: string) => historyMapRef.current.get(videoId)
+    }),
+    []
+  )
+
+  useEffect(() => {
+    let active = true
     void (async () => {
-      const [s, p, h, sh, sc, cf] = await Promise.all([
-        window.api.getSettings(),
-        window.api.getPlaylists(),
-        window.api.getHistory(),
-        window.api.getSearchHistory(),
-        window.api.getSavedChannels(),
-        window.api.getChannelFolders()
-      ])
-      setSettings(s)
-      setPlaylists(p)
-      setHistory(h)
-      setSearchHistory(sh)
-      setSavedChannels(sc)
-      setChannelFolders(cf)
-      setLoaded(true)
+      try {
+        const [s, p, h, sh, sc, cf] = await Promise.all([
+          window.api.getSettings(),
+          window.api.getPlaylists(),
+          window.api.getHistory(),
+          window.api.getSearchHistory(),
+          window.api.getSavedChannels(),
+          window.api.getChannelFolders()
+        ])
+        if (!active) return
+        setSettings(s)
+        setPlaylists(p)
+        setHistory(h)
+        setSearchHistory(sh)
+        setSavedChannels(sc)
+        setChannelFolders(cf)
+      } catch (err) {
+        console.error('[app] failed to load initial state', err)
+      } finally {
+        if (active) setLoaded(true)
+      }
     })()
+    return () => {
+      active = false
+    }
   }, [])
 
   const [systemPrefersReducedMotion, setSystemPrefersReducedMotion] = useState<boolean>(() => {
@@ -144,7 +237,6 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches
   })
 
-  // Listen to OS-level prefers-reduced-motion changes
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
@@ -154,25 +246,21 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
     if (mq.addEventListener) {
       mq.addEventListener('change', onChange)
       return () => mq.removeEventListener('change', onChange)
-    } else {
-      mq.addListener(onChange)
-      return () => mq.removeListener(onChange)
     }
+    mq.addListener(onChange)
+    return () => mq.removeListener(onChange)
   }, [])
 
-  // Resolve whether reduced motion should be active
   const isReducedMotion = useMemo(() => {
     if (settings.reduceMotion === 'on') return true
     if (settings.reduceMotion === 'off') return false
     return systemPrefersReducedMotion
   }, [settings.reduceMotion, systemPrefersReducedMotion])
 
-  // Apply reduced motion state to the document root
   useEffect(() => {
     document.documentElement.dataset.reducedMotion = isReducedMotion ? 'true' : 'false'
   }, [isReducedMotion])
 
-  // Apply the accent palette to the document root.
   useEffect(() => {
     document.documentElement.dataset.accent = settings.accent
   }, [settings.accent])
@@ -244,15 +332,12 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
     setSearchHistory(await window.api.getSearchHistory())
   }, [])
 
-  const recordSearch = useCallback(
-    async (query: string) => {
-      const trimmed = query.trim()
-      if (!trimmed) return
-      await window.api.addSearchHistory(trimmed)
-      setSearchHistory(await window.api.getSearchHistory())
-    },
-    []
-  )
+  const recordSearch = useCallback(async (query: string) => {
+    const trimmed = query.trim()
+    if (!trimmed) return
+    await window.api.addSearchHistory(trimmed)
+    setSearchHistory(await window.api.getSearchHistory())
+  }, [])
 
   const removeSearch = useCallback(async (query: string) => {
     await window.api.removeSearchHistory(query)
@@ -265,16 +350,39 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
   }, [])
 
   const dismissToast = useCallback((id: number) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id))
     const timer = toastTimers.current.get(id)
     if (timer !== undefined) {
       window.clearTimeout(timer)
       toastTimers.current.delete(id)
     }
     if (lastToast.current?.id === id) lastToast.current = null
+    if (isReducedMotionActive()) {
+      setToasts((prev) => prev.filter((t) => t.id !== id))
+      return
+    }
+    if (toastExitTimers.current.has(id)) return
+    setToasts((prev) => prev.map((t) => (t.id === id ? { ...t, exiting: true } : t)))
+    toastExitTimers.current.set(
+      id,
+      window.setTimeout(() => {
+        toastExitTimers.current.delete(id)
+        setToasts((prev) => prev.filter((t) => t.id !== id))
+      }, 190)
+    )
   }, [])
 
-  const toast = useCallback<AppContextValue['toast']>(
+  useEffect(() => {
+    const timers = toastTimers.current
+    const exitTimers = toastExitTimers.current
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer)
+      for (const timer of exitTimers.values()) window.clearTimeout(timer)
+      timers.clear()
+      exitTimers.clear()
+    }
+  }, [])
+
+  const toast = useCallback<FeedbackContextValue['toast']>(
     (message, options) => {
       const timeout = options?.timeout ?? (options?.actionLabel ? 7000 : 4000)
       const schedule = (id: number): void => {
@@ -283,9 +391,6 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
         toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), timeout))
       }
 
-      // The same message raised again while the previous one is still on screen
-      // (e.g. a slider drag) must not pile up: keep one toast and restart its
-      // timer instead of adding another.
       const previous = lastToast.current
       if (previous && previous.message === message) {
         schedule(previous.id)
@@ -294,7 +399,6 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
 
       const id = ++toastId.current
       lastToast.current = { id, message }
-      // Hard cap: a burst can never build a stack taller than the screen.
       setToasts((prev) =>
         [
           ...prev,
@@ -306,10 +410,19 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
     [dismissToast]
   )
 
-  const saveYoutubePlaylist = useCallback<AppContextValue['saveYoutubePlaylist']>(
+  const confirm = useCallback<FeedbackContextValue['confirm']>((message, options) => {
+    return new Promise<boolean>((resolve) => {
+      setConfirmRequest({
+        message,
+        confirmLabel: options?.confirmLabel ?? 'Confirm',
+        danger: options?.danger ?? false,
+        resolve
+      })
+    })
+  }, [])
+
+  const saveYoutubePlaylist = useCallback<PlaylistsContextValue['saveYoutubePlaylist']>(
     async (source) => {
-      // Saving something already saved is a no-op, not something to announce:
-      // every caller reflects the saved state in its own UI instead.
       if (playlistsRef.current.some((p) => p.youtubeId === source.youtubeId)) return
       await window.api.createPlaylist(source.name, {
         youtubeId: source.youtubeId,
@@ -323,15 +436,6 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
     },
     [refreshPlaylists, toast]
   )
-
-  // Fast O(1) lookup map for video watch history, reactive to history changes
-  const historyMap = useMemo(() => {
-    const map = new Map<string, HistoryEntry>()
-    for (const h of history) {
-      map.set(h.videoId, h)
-    }
-    return map
-  }, [history])
 
   const getHistoryProgress = useCallback(
     (videoId: string, fallbackDuration?: number | null): number => {
@@ -349,38 +453,43 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
     [historyMap]
   )
 
-  const updateHistoryPosition = useCallback(
-    (videoId: string, position: number, duration?: number) => {
-      if (!settings.saveWatchHistory) return
-      void window.api.updateHistoryPosition(videoId, position)
-      setHistory((prev) => {
-        const idx = prev.findIndex((h) => h.videoId === videoId)
-        if (idx === -1) {
-          void window.api.getHistory().then((latest) => setHistory(latest))
-          return prev
+  const updateHistoryPosition = useCallback((videoId: string, position: number, duration?: number) => {
+    if (!settingsRef.current.saveWatchHistory) return
+    void window.api.updateHistoryPosition(videoId, position)
+    setHistory((prev) => {
+      const idx = prev.findIndex((h) => h.videoId === videoId)
+      if (idx === -1) {
+        if (!pendingHistorySyncRef.current) {
+          pendingHistorySyncRef.current = true
+          void window.api
+            .getHistory()
+            .then((latest) => setHistory(latest))
+            .catch(() => undefined)
+            .finally(() => {
+              pendingHistorySyncRef.current = false
+            })
         }
-        const existing = prev[idx]
-        if (
-          Math.abs(existing.position - position) < 0.5 &&
-          (!duration || existing.duration === duration)
-        ) {
-          return prev
-        }
-        const updated: HistoryEntry = {
-          ...existing,
-          position,
-          duration: duration ?? existing.duration,
-          watchedAt: Date.now()
-        }
-        const next = [...prev]
-        next[idx] = updated
-        return next
-      })
-    },
-    [settings.saveWatchHistory]
-  )
+        return prev
+      }
+      const existing = prev[idx]
+      if (
+        Math.abs(existing.position - position) < 0.5 &&
+        (!duration || existing.duration === duration)
+      ) {
+        return prev
+      }
+      const updated: HistoryEntry = {
+        ...existing,
+        position,
+        duration: duration ?? existing.duration,
+        watchedAt: Date.now()
+      }
+      const next = [...prev]
+      next[idx] = updated
+      return next
+    })
+  }, [])
 
-  // Fast O(1) set for saved channels, reactive to savedChannels changes
   const savedChannelsSet = useMemo(
     () => new Set(savedChannels.map((c) => c.channelId)),
     [savedChannels]
@@ -391,20 +500,17 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
     [savedChannelsSet]
   )
 
-  // Fast O(1) set for saved YouTube playlists, reactive to playlists changes
   const savedPlaylistsSet = useMemo(
     () => new Set(playlists.map((p) => p.youtubeId).filter((id): id is string => Boolean(id))),
     [playlists]
   )
 
-  /** Whether a YouTube playlist is already bookmarked, so buttons can flip to "Remove". */
   const isYoutubePlaylistSaved = useCallback(
     (youtubeId: string): boolean => savedPlaylistsSet.has(youtubeId),
     [savedPlaylistsSet]
   )
 
-  /** Undoes `saveYoutubePlaylist`, used by the "Remove from playlists" affordances. */
-  const removeYoutubePlaylist = useCallback<AppContextValue['removeYoutubePlaylist']>(
+  const removeYoutubePlaylist = useCallback<PlaylistsContextValue['removeYoutubePlaylist']>(
     async (youtubeId: string) => {
       const target = playlistsRef.current.find((p) => p.youtubeId === youtubeId)
       if (!target) return
@@ -415,7 +521,7 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
     [refreshPlaylists, toast]
   )
 
-  const saveYoutubePlaylistSummary = useCallback<AppContextValue['saveYoutubePlaylistSummary']>(
+  const saveYoutubePlaylistSummary = useCallback<PlaylistsContextValue['saveYoutubePlaylistSummary']>(
     async (summary) => {
       await saveYoutubePlaylist({
         youtubeId: summary.id,
@@ -428,40 +534,25 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
     [saveYoutubePlaylist]
   )
 
-  /** Keeps the stored snapshot of a YouTube playlist in sync with what we just fetched. */
-  const touchYoutubePlaylist = useCallback<AppContextValue['touchYoutubePlaylist']>(
-    (playlist) => {
-      setPlaylists((prev) =>
-        prev.map((p) =>
-          p.id === playlist.id
-            ? {
-                ...p,
-                name: playlist.name,
-                countText: playlist.countText ?? p.countText,
-                thumbnail: playlist.thumbnail ?? p.thumbnail,
-                syncedAt: Date.now()
-              }
-            : p
-        )
+  const touchYoutubePlaylist = useCallback<PlaylistsContextValue['touchYoutubePlaylist']>((playlist) => {
+    setPlaylists((prev) =>
+      prev.map((p) =>
+        p.id === playlist.id
+          ? {
+              ...p,
+              name: playlist.name,
+              countText: playlist.countText ?? p.countText,
+              thumbnail: playlist.thumbnail ?? p.thumbnail,
+              syncedAt: Date.now()
+            }
+          : p
       )
-    },
-    []
-  )
-
-  const confirm = useCallback<AppContextValue['confirm']>((message, options) => {
-    return new Promise<boolean>((resolve) => {
-      setConfirmRequest({
-        message,
-        confirmLabel: options?.confirmLabel ?? 'Confirm',
-        danger: options?.danger ?? false,
-        resolve
-      })
-    })
+    )
   }, [])
 
   const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatus>({
     state: 'idle',
-    currentVersion: '0.5.1'
+    currentVersion: APP_VERSION
   })
 
   useEffect(() => {
@@ -519,66 +610,41 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
     return res
   }, [])
 
-  const value = useMemo<AppContextValue>(
+  const feedbackValue = useMemo<FeedbackContextValue>(
+    () => ({ toast, confirm }),
+    [toast, confirm]
+  )
+
+  const settingsValue = useMemo<SettingsContextValue>(
+    () => ({ settings, isReducedMotion, systemPrefersReducedMotion, saveSettings }),
+    [settings, isReducedMotion, systemPrefersReducedMotion, saveSettings]
+  )
+
+  const playlistsValue = useMemo<PlaylistsContextValue>(
     () => ({
-      settings,
       playlists,
-      history,
-      historyMap,
-      searchHistory,
-      savedChannels,
-      channelFolders,
-      loaded,
-      isReducedMotion,
-      systemPrefersReducedMotion,
-      saveSettings,
       refreshPlaylists,
-      refreshHistory,
-      refreshSearchHistory,
-      refreshSavedChannels,
-      refreshChannelFolders,
-      saveChannel,
-      updateSavedChannel,
-      removeSavedChannel,
-      toggleFavoriteChannel,
-      createChannelFolder,
-      renameChannelFolder,
-      deleteChannelFolder,
-      recordSearch,
-      removeSearch,
-      clearSearchHistory,
-      updateHistoryPosition,
-      getHistoryProgress,
-      getHistoryEntry,
-      isChannelSaved,
       saveYoutubePlaylist,
       saveYoutubePlaylistSummary,
       isYoutubePlaylistSaved,
       removeYoutubePlaylist,
-      touchYoutubePlaylist,
-      exportData,
-      importData,
-      toast,
-      confirm,
-      updaterStatus,
-      checkForUpdates,
-      installUpdate
+      touchYoutubePlaylist
     }),
     [
-      settings,
       playlists,
-      history,
-      historyMap,
-      searchHistory,
+      refreshPlaylists,
+      saveYoutubePlaylist,
+      saveYoutubePlaylistSummary,
+      isYoutubePlaylistSaved,
+      removeYoutubePlaylist,
+      touchYoutubePlaylist
+    ]
+  )
+
+  const savedChannelsValue = useMemo<SavedChannelsContextValue>(
+    () => ({
       savedChannels,
       channelFolders,
-      loaded,
-      isReducedMotion,
-      systemPrefersReducedMotion,
-      saveSettings,
-      refreshPlaylists,
-      refreshHistory,
-      refreshSearchHistory,
       refreshSavedChannels,
       refreshChannelFolders,
       saveChannel,
@@ -588,26 +654,60 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
       createChannelFolder,
       renameChannelFolder,
       deleteChannelFolder,
+      isChannelSaved
+    }),
+    [
+      savedChannels,
+      channelFolders,
+      refreshSavedChannels,
+      refreshChannelFolders,
+      saveChannel,
+      updateSavedChannel,
+      removeSavedChannel,
+      toggleFavoriteChannel,
+      createChannelFolder,
+      renameChannelFolder,
+      deleteChannelFolder,
+      isChannelSaved
+    ]
+  )
+
+  const searchHistoryValue = useMemo<SearchHistoryContextValue>(
+    () => ({
+      searchHistory,
+      refreshSearchHistory,
       recordSearch,
       removeSearch,
-      clearSearchHistory,
+      clearSearchHistory
+    }),
+    [searchHistory, refreshSearchHistory, recordSearch, removeSearch, clearSearchHistory]
+  )
+
+  const historyValue = useMemo<HistoryContextValue>(
+    () => ({
+      history,
+      historyMap,
+      refreshHistory,
       updateHistoryPosition,
       getHistoryProgress,
-      getHistoryEntry,
-      isChannelSaved,
-      saveYoutubePlaylist,
-      saveYoutubePlaylistSummary,
-      isYoutubePlaylistSaved,
-      removeYoutubePlaylist,
-      touchYoutubePlaylist,
-      exportData,
-      importData,
-      toast,
-      confirm,
-      updaterStatus,
-      checkForUpdates,
-      installUpdate
-    ]
+      getHistoryEntry
+    }),
+    [history, historyMap, refreshHistory, updateHistoryPosition, getHistoryProgress, getHistoryEntry]
+  )
+
+  const historyActionsValue = useMemo<HistoryActionsContextValue>(
+    () => ({ refreshHistory, updateHistoryPosition }),
+    [refreshHistory, updateHistoryPosition]
+  )
+
+  const updaterValue = useMemo<UpdaterContextValue>(
+    () => ({ updaterStatus, checkForUpdates, installUpdate }),
+    [updaterStatus, checkForUpdates, installUpdate]
+  )
+
+  const dataStatusValue = useMemo<DataStatusContextValue>(
+    () => ({ loaded, exportData, importData }),
+    [loaded, exportData, importData]
   )
 
   const respond = (result: boolean): void => {
@@ -616,64 +716,151 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
   }
 
   return (
-    <AppContext.Provider value={value}>
-      {children}
-      {/* Announced as a polite live region: toasts are the app's only feedback
-          channel for things like "Settings saved" and SponsorBlock skips, and
-          without this a screen-reader user gets no confirmation at all. */}
-      <div className="toast-stack" role="status" aria-live="polite" aria-relevant="additions text">
-        {toasts.map((t) => (
-          <div key={t.id} className="toast">
-            <span className="toast__message">{t.message}</span>
-            {t.actionLabel && (
-              <button
-                className="toast__action"
-                onClick={() => {
-                  t.onAction?.()
-                  dismissToast(t.id)
-                }}
-              >
-                {t.actionLabel}
-              </button>
-            )}
-            <button className="toast__close" aria-label="Dismiss" onClick={() => dismissToast(t.id)}>
-              <svg width={14} height={14} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
-              </svg>
-            </button>
-          </div>
-        ))}
-      </div>
-      {confirmRequest && (
-        /* Was a hand-rolled copy of the modal shell, and so it was missing
-           everything `Dialog` fixes: no portal (the scrim was laid out against
-           whatever ancestor `confirm()` was called from), no Tab trap (tabbing
-           out walked into the page behind it), and no backdrop
-           `stopPropagation` (React portals bubble along the React tree, so a
-           scrim click could activate the row that opened the prompt). */
-        <Dialog title={confirmRequest.message} initialFocus="auto" onClose={() => respond(false)}>
-          <div className="modal__actions">
-            {/* Focus lands on Cancel: a destructive confirmation should never
-                be one stray Enter away from being accepted. `initialFocus="auto"`
-                hands focus management to this button instead of the panel. */}
-            <button className="btn btn--text" autoFocus onClick={() => respond(false)}>
-              Cancel
-            </button>
-            <button
-              className={`btn ${confirmRequest.danger ? 'btn--danger' : 'btn--filled'}`}
-              onClick={() => respond(true)}
-            >
-              {confirmRequest.confirmLabel}
-            </button>
-          </div>
-        </Dialog>
-      )}
-    </AppContext.Provider>
+    <FeedbackContext.Provider value={feedbackValue}>
+      <SettingsContext.Provider value={settingsValue}>
+        <PlaylistsContext.Provider value={playlistsValue}>
+          <SavedChannelsContext.Provider value={savedChannelsValue}>
+            <SearchHistoryContext.Provider value={searchHistoryValue}>
+              <HistoryActionsContext.Provider value={historyActionsValue}>
+                <HistoryStoreContext.Provider value={historySubscriptionStore}>
+                  <HistoryContext.Provider value={historyValue}>
+                    <UpdaterContext.Provider value={updaterValue}>
+                      <DataStatusContext.Provider value={dataStatusValue}>
+                        {children}
+                        <div className="toast-stack" role="status" aria-live="polite" aria-relevant="additions text">
+                          {toasts.map((t) => (
+                            <div
+                              key={t.id}
+                              className="toast"
+                              data-state={t.exiting ? 'closing' : 'open'}
+                            >
+                              <span className="toast__message">{t.message}</span>
+                              {t.actionLabel && (
+                                <button
+                                  className="toast__action"
+                                  onClick={() => {
+                                    t.onAction?.()
+                                    dismissToast(t.id)
+                                  }}
+                                >
+                                  {t.actionLabel}
+                                </button>
+                              )}
+                              <button className="toast__close" aria-label="Dismiss" onClick={() => dismissToast(t.id)}>
+                                <svg width={14} height={14} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                  <path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
+                                </svg>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                        {confirmPresence.mounted && confirmPresence.value && (
+                          <Dialog
+                            title={confirmPresence.value.message}
+                            open={confirmRequest != null}
+                            initialFocus="auto"
+                            onClose={() => respond(false)}
+                          >
+                            <div className="modal__actions">
+                              <button className="btn btn--text" autoFocus onClick={() => respond(false)}>
+                                Cancel
+                              </button>
+                              <button
+                                className={`btn ${confirmPresence.value.danger ? 'btn--danger' : 'btn--filled'}`}
+                                onClick={() => respond(true)}
+                              >
+                                {confirmPresence.value.confirmLabel}
+                              </button>
+                            </div>
+                          </Dialog>
+                        )}
+                      </DataStatusContext.Provider>
+                    </UpdaterContext.Provider>
+                  </HistoryContext.Provider>
+                </HistoryStoreContext.Provider>
+              </HistoryActionsContext.Provider>
+            </SearchHistoryContext.Provider>
+          </SavedChannelsContext.Provider>
+        </PlaylistsContext.Provider>
+      </SettingsContext.Provider>
+    </FeedbackContext.Provider>
   )
 }
 
+function useRequiredContext<T>(ctx: React.Context<T | null>, name: string): T {
+  const value = useContext(ctx)
+  if (!value) throw new Error(`${name} must be used within AppProvider`)
+  return value
+}
+
+export function useFeedback(): FeedbackContextValue {
+  return useRequiredContext(FeedbackContext, 'useFeedback')
+}
+
+export function useSettings(): SettingsContextValue {
+  return useRequiredContext(SettingsContext, 'useSettings')
+}
+
+export function usePlaylists(): PlaylistsContextValue {
+  return useRequiredContext(PlaylistsContext, 'usePlaylists')
+}
+
+export function useSavedChannels(): SavedChannelsContextValue {
+  return useRequiredContext(SavedChannelsContext, 'useSavedChannels')
+}
+
+export function useSearchHistory(): SearchHistoryContextValue {
+  return useRequiredContext(SearchHistoryContext, 'useSearchHistory')
+}
+
+export function useHistory(): HistoryContextValue {
+  return useRequiredContext(HistoryContext, 'useHistory')
+}
+
+export function useHistoryActions(): HistoryActionsContextValue {
+  return useRequiredContext(HistoryActionsContext, 'useHistoryActions')
+}
+
+/** Subscribes to a single video's HistoryEntry via useSyncExternalStore without cascading across sibling cards. */
+export function useVideoHistoryEntry(videoId: string | null | undefined): HistoryEntry | undefined {
+  const store = useRequiredContext(HistoryStoreContext, 'useVideoHistoryEntry')
+  return useSyncExternalStore(
+    store.subscribe,
+    () => (videoId ? store.getEntry(videoId) : undefined),
+    () => undefined
+  )
+}
+
+export function useUpdater(): UpdaterContextValue {
+  return useRequiredContext(UpdaterContext, 'useUpdater')
+}
+
+export function useDataStatus(): DataStatusContextValue {
+  return useRequiredContext(DataStatusContext, 'useDataStatus')
+}
+
+/** Backward-compatible combined hook; prefer slice hooks above in hot render paths. */
 export function useApp(): AppContextValue {
-  const ctx = useContext(AppContext)
-  if (!ctx) throw new Error('useApp must be used within AppProvider')
-  return ctx
+  const settings = useSettings()
+  const playlists = usePlaylists()
+  const savedChannels = useSavedChannels()
+  const searchHistory = useSearchHistory()
+  const history = useHistory()
+  const feedback = useFeedback()
+  const updater = useUpdater()
+  const dataStatus = useDataStatus()
+
+  return useMemo(
+    () => ({
+      ...settings,
+      ...playlists,
+      ...savedChannels,
+      ...searchHistory,
+      ...history,
+      ...feedback,
+      ...updater,
+      ...dataStatus
+    }),
+    [settings, playlists, savedChannels, searchHistory, history, feedback, updater, dataStatus]
+  )
 }

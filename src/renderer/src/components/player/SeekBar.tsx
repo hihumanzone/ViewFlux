@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { formatTime as fmt } from '../../lib/format'
+import { usePresenceValue } from '../../lib/usePresence'
 import { SponsorLayer } from './SponsorLayer'
 import { clamp, clamp01, type Chapter, type LiveWindow, type SponsorSegment } from './types'
 
@@ -44,16 +45,25 @@ export const SeekBar = memo(function SeekBar({
   const [tooltipWidth, setTooltipWidth] = useState<number>(100)
   const tooltipRef = useRef<HTMLDivElement>(null)
   const scrubTimeRef = useRef(0)
+  const resetTimerRef = useRef<number | null>(null)
 
-  // Measure tooltip width whenever it renders or chapter title changes
+  const scheduleSeekTargetReset = (): void => {
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current)
+    }
+    resetTimerRef.current = window.setTimeout(() => {
+      resetTimerRef.current = null
+      setSeekTarget(null)
+    }, 350)
+  }
+
   useEffect(() => {
-    if (tooltipRef.current) {
-      const w = tooltipRef.current.offsetWidth
-      if (w > 0 && w !== tooltipWidth) {
-        setTooltipWidth(w)
+    return () => {
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current)
       }
     }
-  })
+  }, [])
 
   // VOD scrubs [0, duration]; live scrubs the DVR window, whose `start` slides
   // forward as the broadcast continues. Everything below is expressed relative
@@ -104,8 +114,7 @@ export const SeekBar = memo(function SeekBar({
     setSeekTarget(scrubTimeRef.current)
     onSeek(scrubTimeRef.current)
     onScrubEnd?.()
-    // Reset seekTarget after a brief timeout so the video position takes over
-    window.setTimeout(() => setSeekTarget(null), 350)
+    scheduleSeekTargetReset()
   }
 
   const onPointerLeave = (): void => {
@@ -146,6 +155,7 @@ export const SeekBar = memo(function SeekBar({
     setSeekTarget(clamped)
     scrubTimeRef.current = clamped
     onSeek(clamped)
+    scheduleSeekTargetReset()
   }
 
   /** Playhead position along the bar, 0-100. */
@@ -180,19 +190,51 @@ export const SeekBar = memo(function SeekBar({
     return chapters.find((c) => hoverTime >= c.start && hoverTime < c.end) ?? null
   }, [hoverTime, hasChapters, chapters])
 
-  const tooltipStyle = useMemo(() => {
-    if (hoverX == null || barWidth == null) return undefined
-    const tw = tooltipWidth || 100
-    const pad = 8
-    const minLeft = pad
-    const maxLeft = Math.max(pad, barWidth - tw - pad)
-    const idealLeft = hoverX - tw / 2
-    const clampedLeft = Math.max(minLeft, Math.min(maxLeft, idealLeft))
-    return {
-      left: `${clampedLeft}px`,
-      transform: 'none'
+  const showTooltip = hoverPct != null && hoverTime != null && !scrubbing
+  const activeHoverData = useMemo(
+    () => (showTooltip ? { pct: hoverPct, time: hoverTime, chapter: hoverChapter } : null),
+    [showTooltip, hoverPct, hoverTime, hoverChapter]
+  )
+  const tooltipPresence = usePresenceValue(activeHoverData, 120)
+  const displayHover = tooltipPresence.value
+
+  useEffect(() => {
+    if (!showTooltip || !tooltipRef.current) return
+    const w = tooltipRef.current.offsetWidth
+    if (w > 0 && w !== tooltipWidth) {
+      setTooltipWidth(w)
     }
-  }, [hoverX, barWidth, tooltipWidth])
+  }, [showTooltip, hoverChapter?.title, live, hoverTime, tooltipWidth])
+
+  const lastTooltipLeftRef = useRef<number | null>(null)
+  const tooltipStyle = useMemo(() => {
+    if (hoverX != null && barWidth != null) {
+      const tw = tooltipWidth || 100
+      const pad = 8
+      const minLeft = pad
+      const maxLeft = Math.max(pad, barWidth - tw - pad)
+      const idealLeft = hoverX - tw / 2
+      const clampedLeft = Math.max(minLeft, Math.min(maxLeft, idealLeft))
+      lastTooltipLeftRef.current = clampedLeft
+      return {
+        left: `${clampedLeft}px`,
+        transform: 'none'
+      }
+    }
+    if (lastTooltipLeftRef.current != null && tooltipPresence.mounted) {
+      return {
+        left: `${lastTooltipLeftRef.current}px`,
+        transform: 'none'
+      }
+    }
+    return undefined
+  }, [hoverX, barWidth, tooltipWidth, tooltipPresence.mounted])
+
+  useEffect(() => {
+    if (!tooltipPresence.mounted) {
+      lastTooltipLeftRef.current = null
+    }
+  }, [tooltipPresence.mounted])
 
   const ariaValue = live
     ? {
@@ -229,22 +271,24 @@ export const SeekBar = memo(function SeekBar({
       onKeyDown={onSeekKeyDown}
     >
       {/* Floating Hover Time Preview Tooltip */}
-      {hoverPct != null && hoverTime != null && !scrubbing && (
+      {tooltipPresence.mounted && displayHover && (
         <div
           ref={tooltipRef}
           className="seek__tooltip"
-          style={tooltipStyle ?? { left: `${hoverPct}%` }}
+          data-state={tooltipPresence.state}
+          style={tooltipStyle ?? { left: `${displayHover.pct}%` }}
+          onAnimationEnd={tooltipPresence.onAnimationEnd}
           aria-hidden="true"
         >
           {live ? (
             <span className="seek__tooltip-time seek__tooltip-time--live">
-              {behindSeconds >= 1 ? `-${Math.round(rangeEnd - hoverTime)}s` : 'LIVE'}
+              {rangeEnd - displayHover.time >= 1 ? `-${Math.round(rangeEnd - displayHover.time)}s` : 'LIVE'}
             </span>
           ) : (
-            <span className="seek__tooltip-time">{fmt(hoverTime)}</span>
+            <span className="seek__tooltip-time">{fmt(displayHover.time)}</span>
           )}
-          {hoverChapter && (
-            <span className="seek__tooltip-chapter">{hoverChapter.title}</span>
+          {displayHover.chapter && (
+            <span className="seek__tooltip-chapter">{displayHover.chapter.title}</span>
           )}
         </div>
       )}

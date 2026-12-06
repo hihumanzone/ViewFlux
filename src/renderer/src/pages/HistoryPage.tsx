@@ -9,12 +9,15 @@ import { VideoOptions } from '../components/VideoOptions'
 import { MasonryGrid } from '../components/MasonryGrid'
 import { ViewModeToggle } from '../components/ViewModeToggle'
 import { useViewMode } from '../lib/useViewMode'
+import { useBrokenImage } from '../lib/useBrokenImage'
 import { formatCount, formatDuration, formatRelative, formatVideoPublished } from '../lib/format'
 import { navigate } from '../lib/router'
-import { useApp } from '../state/AppContext'
+import { useFeedback, useHistory, useSettings } from '../state/AppContext'
 
 export function HistoryPage(): React.JSX.Element {
-  const { history, settings, refreshHistory, confirm, toast } = useApp()
+  const { history, refreshHistory } = useHistory()
+  const { settings } = useSettings()
+  const { confirm, toast } = useFeedback()
   const [searchQuery, setSearchQuery] = useState('')
   const [viewMode, setViewMode] = useViewMode('history')
 
@@ -43,6 +46,9 @@ export function HistoryPage(): React.JSX.Element {
       (h) => h.position > 10 && h.duration != null && h.position < h.duration - 15
     )
   }, [history])
+  const { broken: resumeThumbBroken, onError: onResumeThumbError } = useBrokenImage(
+    mostRecentInProgress?.thumbnail
+  )
 
   const filteredHistory = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
@@ -87,7 +93,18 @@ export function HistoryPage(): React.JSX.Element {
           onClick={() => navigate(`#/watch/${mostRecentInProgress.videoId}`)}
           title={`Resume ${mostRecentInProgress.title}`}
         >
-          <img className="resume-banner__thumb" src={mostRecentInProgress.thumbnail} alt="" />
+          {mostRecentInProgress.thumbnail && !resumeThumbBroken ? (
+            <img
+              className="resume-banner__thumb"
+              src={mostRecentInProgress.thumbnail}
+              alt=""
+              onError={onResumeThumbError}
+            />
+          ) : (
+            <div className="resume-banner__thumb resume-banner__thumb--fallback" aria-hidden="true">
+              <Icon name="play" size={22} />
+            </div>
+          )}
           <div className="resume-banner__body">
             <span className="resume-banner__tag">
               <Icon name="history" size={14} /> Resume watching
@@ -168,7 +185,7 @@ export function HistoryPage(): React.JSX.Element {
             </MasonryGrid>
           ) : (
             <ul key={searchQuery ? 'filtered' : 'all'} className="list animate-fade-up">
-              {filteredHistory.map((entry, index) => {
+              {filteredHistory.map((entry) => {
                 const hasDuration = entry.duration != null && entry.duration > 0
                 const pct = hasDuration
                   ? Math.min(100, Math.max(0, (entry.position / entry.duration!) * 100))
@@ -177,7 +194,7 @@ export function HistoryPage(): React.JSX.Element {
 
                 return (
                   <ListRow
-                    key={`${entry.videoId}-${index}`}
+                    key={entry.videoId}
                     to={`#/watch/${entry.videoId}`}
                     videoId={entry.videoId}
                     thumbnail={entry.thumbnail}

@@ -48,7 +48,7 @@ const RESERVED_PATHS = new Set([
   'history'
 ])
 
-const KNOWN_CHANNEL_TABS = new Set(['videos', 'playlists', 'releases', 'about'])
+const KNOWN_CHANNEL_TABS = new Set(['videos', 'live', 'playlists', 'releases', 'about'])
 
 /**
  * Parses time strings from YouTube URLs (e.g. "120", "120s", "2m30s", "1h2m3s", "1h", "45m", "01:23:45", "2:30").
@@ -105,6 +105,10 @@ export function resolveYouTubeUrl(input: string): string | null {
     let urlStr = input.trim()
     if (!urlStr) return null
 
+    // Strip trailing sentence punctuation outside wrappers first (e.g. `<https://youtu.be/abc>.`)
+    urlStr = urlStr.replace(/[.,;:!?]+$/, '').trim()
+    if (!urlStr) return null
+
     // Strip enclosing quotes or brackets: "...", '...', <...>, (...)
     if (
       (urlStr.startsWith('"') && urlStr.endsWith('"')) ||
@@ -116,7 +120,7 @@ export function resolveYouTubeUrl(input: string): string | null {
     }
     if (!urlStr) return null
 
-    // Strip trailing punctuation often copied from text/markdown
+    // Strip trailing punctuation often copied inside markdown/text
     urlStr = urlStr.replace(/[.,;:!?)]+$/, '').trim()
     if (!urlStr) return null
 
@@ -258,8 +262,10 @@ export function resolveYouTubeUrl(input: string): string | null {
 
     // Helper for channel tab parameter
     const channelTabParam = (tab?: string): string => {
-      if (tab && KNOWN_CHANNEL_TABS.has(tab.toLowerCase())) {
-        return `?tab=${tab.toLowerCase()}`
+      if (!tab) return ''
+      const normalized = tab.toLowerCase() === 'streams' ? 'live' : tab.toLowerCase()
+      if (KNOWN_CHANNEL_TABS.has(normalized)) {
+        return `?tab=${normalized}`
       }
       return ''
     }

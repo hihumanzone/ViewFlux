@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import shaka from 'shaka-player'
-import { isAudioItagUrl, languageName } from '../../../../shared/media'
+import { languageName } from '../../../../shared/media'
 import { appendPlayerDebugLog } from './usePlayerDebugLogs'
+import {
+  applyTrackPreferences,
+  audioCodeOf,
+  buildLiveStreamingConfig,
+  buildShakaPlayerConfig,
+  createProxyRequestFilter,
+  createRangeResponseFilter,
+  resolveOriginalTrack
+} from './shakaConfig'
+import { usePlaybackWatchdog } from './usePlaybackWatchdog'
 import {
   audioCode,
   formatPlayerError,
@@ -9,6 +19,7 @@ import {
   sameLanguage,
   type AudioTrack,
   type PlayerProps,
+  type StreamStatsSnapshot,
   type TextTrack,
   type VariantTrack
 } from './types'
@@ -49,81 +60,6 @@ export interface UseShakaPlayerProps {
   onOsd?: (text: string, icon?: string) => void
 }
 
-/**
- * Live streams arrive from the main process as YouTube's own DASH MPD
- * (`type="dynamic"`, `minimumUpdatePeriod="PT5S"`, `timeShiftBufferDepth` of up
- * to 4 hours, fMP4 segments) and only fall back to YouTube's classic HLS master
- * (`#EXT-X-VERSION:3`, 5 s `#EXTINF`, a 30 s DVR window, demuxed MPEG-TS video +
- * raw `ID3` audio) when no DASH manifest is available for the broadcast.
- *
- * Everything in this block is timeline-agnostic and applies to both, but the
- * *reasons* differ, so they are worth spelling out:
- *
- * - `bufferBehind` / `rebufferingGoal` are measured in seconds of *media*. The
- *   VOD values (60 s behind, 2 s clear of the back) are sized for a long file;
- *   on the HLS fallback they reach past the end of a 30 s window, which makes
- *   Shaka stall at the back edge or evict what it just downloaded.
- * - `safeSeekEndOffset` parks the playhead a couple of seconds inside the window
- *   rather than exactly on the sliding edge.
- * - `returnToEndOfLiveWindowWhenOutside` is what snaps us back to the live edge
- *   when the window slides past the playhead. NewPipe does the same thing
- *   (re-preparing on `ERROR_CODE_BEHIND_LIVE_WINDOW`).
- * - `stallThreshold` drops from the VOD 5 s to 1 s so a freeze is caught inside a
- *   single segment.
- * - `disableText` / `disableIFrames` / `disableThumbnails`: the only subtitles
- *   we ever show are the separately fetched VTT tracks added through
- *   `addTextTrackAsync`, and re-parsing the extra renditions out of a manifest
- *   that rewrites itself every few seconds is a well-known source of
- *   intermittent live stalls.
- *
- * The `manifest.hls.*` keys in {@link LIVE_MANIFEST_CONFIG} are inert unless the
- * HLS fallback is actually used — Shaka only consults them when parsing HLS.
- *
- * `liveSync` is deliberately left off. It trims latency *relative to
- * `seekRange().end`*, which already sits `presentationDelay` behind the true
- * live edge — pairing it with an explicit presentation delay would count the
- * cushion twice and slowly walk the stream away from live. The playhead
- * already follows the edge on its own, so we pin the delay and expose an
- * explicit "Go live" control instead.
- */
-const buildLiveStreamingConfig = (): Record<string, unknown> => ({
-  rebufferingGoal: 2,
-  bufferingGoal: 10,
-  bufferBehind: 15,
-  // Land a couple of seconds inside the window instead of exactly on its edge.
-  safeSeekEndOffset: 2,
-  // Already the Shaka default, but load-bearing here: it is what snaps us back
-  // to the live edge when the DVR window slides past the playhead (NewPipe
-  // does the same thing on ERROR_CODE_BEHIND_LIVE_WINDOW).
-  returnToEndOfLiveWindowWhenOutside: true,
-  // React to a freeze in ~2 s.
-  stallThreshold: 2,
-  stallEnabled: true
-})
-
-/**
- * Manifest-parser settings for live. Only consulted while Shaka parses the
- * manifest, so this has to be applied before `load()` — the streaming half of
- * the live config is separate because it stays adjustable afterwards.
- *
- * The `hls` block configures Shaka's HLS parser: `sequenceMode: false` ensures
- * segments are appended in 'segments' mode, preserving presentation timestamps
- * and keeping demuxed audio and video tracks synchronized.
- */
-const LIVE_MANIFEST_CONFIG = {
-  // The only subtitles we ever show are the separately fetched VTT tracks added
-  // through `addTextTrackAsync`; re-parsing the extra renditions out of a
-  // manifest that rewrites itself every few seconds is a well-known source of
-  // intermittent live stalls.
-  disableText: true,
-  disableIFrames: true,
-  disableThumbnails: true,
-  hls: {
-    sequenceMode: false,
-    liveSegmentsDelay: 2
-  }
-}
-
 /** `shaka.util.Error.Code.LOAD_INTERRUPTED` — see `onPlayerError` for why. */
 const CODE_LOAD_INTERRUPTED = 7000
 
@@ -147,57 +83,13 @@ const LIVE_RECOVERABLE_CODES = new Set([1011, 4053])
 /** How far behind the live edge we still count as "live" for the UI. */
 const LIVE_EDGE_TOLERANCE = 8
 
-/* ---- Audio language helpers ------------------------------------------------
- *
- * The original-dub logic used to be spelled out inline at every call site, which
- * let the three copies drift. They all reduce to the same two questions —
- * "are these the same language?" and "which track is the original?" — so they
- * live here now.
- *
- * `normLang` / `sameLanguage` live in `./types` next to `audioCode` because the
- * audio menu has to compare codes the same way; see the note there.
- */
-
-/**
- * The audio track we want by default: the video's original dub, falling back to
- * English and then to whatever the manifest offers first. `wanted` comes from
- * the main process, which resolves it from the player response's
- * `audioIsDefault`/`is_original` markers.
- */
-const resolveOriginalTrack = (
-  audio: AudioTrack[],
-  wanted: string | null
-): AudioTrack | undefined => {
-  if (audio.length === 0) return undefined
-  const target = normLang(wanted)
-  if (target) {
-    const exact = audio.find((track) => normLang(audioCode(track)) === target)
-    if (exact) return exact
-    const loose = audio.find((track) => sameLanguage(audioCode(track), target))
-    if (loose) return loose
-  }
-  return audio.find((track) => sameLanguage(audioCode(track), 'en')) ?? audio[0]
-}
-
 /**
  * The audio language Shaka is *actually* playing right now, read back from the
  * player rather than remembered.
- *
- * This has to be authoritative. `player.selectAudioTrack()` can be silently
- * overridden by the ABR manager (Shaka itself warns about this in `player.js`:
- * "Changing tracks while abr manager is enabled will likely result in the
- * selected track being overridden"), by a later `selectVariantTrack()`, or by
- * the fresh adaptation set criteria that every `load()` rebuilds. Any of those
- * leave the UI confidently reporting a track that is not the one on screen, so
- * the menu must ask the player instead of trusting its own optimistic state.
- *
- * `getAudioTracks()` already marks the live one (`active` is derived from the
- * current variant). The variant scan is a fallback for the window between a
- * variant switch and that flag settling.
  */
 const activeAudioCode = (player: shaka.Player): string | null => {
   const activeTrack = player.getAudioTracks().find((track) => track.active)
-  if (activeTrack) return normLang(audioCode(activeTrack))
+  if (activeTrack) return normLang(audioCodeOf(activeTrack))
   const activeVariant = player.getVariantTracks().find((track) => track.active)
   return activeVariant?.audioLanguage ? normLang(activeVariant.audioLanguage) : null
 }
@@ -264,6 +156,8 @@ export function useShakaPlayer({
     recoveryResumePosRef.current = 0
     recoveryActiveRef.current = false
     isRecoveringRef.current = false
+    progressiveTriedRef.current = false
+    progressiveActiveRef.current = false
     setErrorMsg('')
     setErrorTitle('')
     setErrorCode(undefined)
@@ -310,8 +204,12 @@ export function useShakaPlayer({
   const failPermanentlyRef = useRef<((reason: unknown) => void) | null>(null)
   const selectedHeightRef = useRef<number | null>(null)
   selectedHeightRef.current = selectedHeight
+  const selectedAudioTierRef = useRef<string | null>(null)
+  selectedAudioTierRef.current = selectedAudioTier
   const preferredQualityRef = useRef(preferredQuality)
   preferredQualityRef.current = preferredQuality
+  const progressiveTriedRef = useRef(false)
+  const progressiveActiveRef = useRef(false)
   /**
    * The audio language we want playing: the viewer's explicit pick, or else the
    * original dub. Survives manifest reloads (which rebuild Shaka's adaptation
@@ -842,11 +740,17 @@ export function useShakaPlayer({
 
   useEffect(() => {
     return () => {
+      if (captionsLoadingTimerRef.current) {
+        clearTimeout(captionsLoadingTimerRef.current)
+        captionsLoadingTimerRef.current = null
+      }
       if (seekAccumulatorRef.current.timer) {
         window.clearTimeout(seekAccumulatorRef.current.timer)
+        seekAccumulatorRef.current.timer = null
       }
       if (seekDebounceTimerRef.current) {
         window.clearTimeout(seekDebounceTimerRef.current)
+        seekDebounceTimerRef.current = null
       }
     }
   }, [])
@@ -893,12 +797,15 @@ export function useShakaPlayer({
 
       const total = seekAccumulatorRef.current.total
       seekAccumulatorRef.current.timer = window.setTimeout(() => {
+        seekAccumulatorRef.current.timer = null
         seekAccumulatorRef.current.total = 0
       }, 850)
 
-      const formatted = total > 0 ? `+${total}s` : `${total}s`
-      const icon = total > 0 ? 'forward' : total < 0 ? 'back' : delta >= 0 ? 'forward' : 'back'
-      onOsd?.(formatted, icon)
+      if (total !== 0) {
+        const formatted = total > 0 ? `+${total}s` : `${total}s`
+        const icon = total > 0 ? 'forward' : 'back'
+        onOsd?.(formatted, icon)
+      }
 
       appendPlayerDebugLog({
         level: 'DEBUG',
@@ -967,6 +874,8 @@ export function useShakaPlayer({
     // the previous one happened to be left on.
     audioLangRef.current = null
     repinAttemptsRef.current = 0
+    progressiveTriedRef.current = false
+    progressiveActiveRef.current = false
     setSelectedAudioLang(null)
     setAudioTracks([])
 
@@ -992,6 +901,7 @@ export function useShakaPlayer({
     }
 
     let retryTimer: ReturnType<typeof setTimeout> | null = null
+    let retryPending = false
 
     const failPermanently = (errOrReason: unknown): void => {
       if (disposed) return
@@ -999,6 +909,7 @@ export function useShakaPlayer({
         clearTimeout(retryTimer)
         retryTimer = null
       }
+      retryPending = false
       isRecoveringRef.current = false
       recoveryActiveRef.current = false
       try {
@@ -1038,9 +949,95 @@ export function useShakaPlayer({
       })
     }
 
+    const tryProgressiveFallback = async (resumeAt: number): Promise<boolean> => {
+      if (disposed || liveRef.current || progressiveTriedRef.current) return false
+      progressiveTriedRef.current = true
+      setStatusText('DASH unavailable — switching to progressive fallback…')
+      appendPlayerDebugLog({
+        level: 'WARN',
+        subsystem: 'RECOVERY',
+        action: 'PROGRESSIVE_FALLBACK_START',
+        message: 'Attempting progressive muxed stream fallback after exhausting DASH attempts',
+        trigger: 'recoverPlayback exhausted DASH retries',
+        nextStep: 'Requesting progressive muxed URL via window.api.getProgressiveUrl'
+      })
+      try {
+        const progressiveUrl = await window.api.getProgressiveUrl(videoId)
+        if (disposed || !progressiveUrl) return false
+
+        await player.unload().catch(() => undefined)
+        await player.detach().catch(() => undefined)
+        if (disposed) return false
+
+        const loadedOk = await new Promise<boolean>((resolve) => {
+          let settled = false
+          const finish = (ok: boolean): void => {
+            if (settled) return
+            settled = true
+            window.clearTimeout(timeoutId)
+            video.removeEventListener('loadedmetadata', onLoaded)
+            video.removeEventListener('error', onErr)
+            resolve(ok)
+          }
+          const onLoaded = (): void => finish(true)
+          const onErr = (): void => finish(false)
+          const timeoutId = window.setTimeout(() => finish(false), 12_000)
+          video.addEventListener('loadedmetadata', onLoaded, { once: true })
+          video.addEventListener('error', onErr, { once: true })
+          video.src = progressiveUrl
+          video.load()
+        })
+
+        if (disposed || !loadedOk) {
+          return false
+        }
+
+        progressiveActiveRef.current = true
+        video.preservesPitch = preservePitch
+        video.playbackRate = safeInitialSpeed
+        video.volume = Math.min(1, Math.max(0, initialVolume))
+        const end = video.duration || 0
+        if (Number.isFinite(resumeAt) && resumeAt > 0.5 && (!end || resumeAt < end - 1)) {
+          try {
+            video.currentTime = resumeAt
+          } catch {
+            /* ignore seek error */
+          }
+        }
+        if (Number.isFinite(end) && end > 0) setDuration(end)
+        setVariantTracks([])
+        setAudioTracks([])
+        setStatus('ready')
+        setBusy(false)
+        setStatusText('')
+        setErrorMsg('')
+        setErrorTitle('')
+        setErrorCode(undefined)
+        lastProgressRef.current = { t: video.currentTime, at: Date.now() }
+        void video.play().catch(() => undefined)
+        onOsd?.('Switched to compatibility mode', 'tune')
+        appendPlayerDebugLog({
+          level: 'INFO',
+          subsystem: 'RECOVERY',
+          action: 'PROGRESSIVE_FALLBACK_ACTIVE',
+          message: 'Switched playback cleanly to progressive muxed fallback stream',
+          trigger: 'getProgressiveUrl succeeded',
+          nextStep: 'Playing muxed stream directly on HTMLVideoElement'
+        })
+        return true
+      } catch {
+        return false
+      }
+    }
+
     const recoverPlayback = async (reason: string): Promise<void> => {
       if (disposed) return
-      if (isRecoveringRef.current) {
+      if (retryTimer) {
+        clearTimeout(retryTimer)
+        retryTimer = null
+        retryPending = false
+      }
+      if (isRecoveringRef.current || retryPending) {
         appendPlayerDebugLog({
           level: 'DEBUG',
           subsystem: 'RECOVERY',
@@ -1049,12 +1046,12 @@ export function useShakaPlayer({
           trigger: reason,
           nextStep: 'Awaiting completion of ongoing recovery cycle'
         })
-        console.log('[player] recovery already in progress, skipping duplicate trigger:', reason)
         return
       }
 
       if (recoveryCount.current >= 3) {
-        failPermanently(reason)
+        const switched = await tryProgressiveFallback(video.currentTime || startPosition)
+        if (!switched) failPermanently(reason)
         return
       }
 
@@ -1102,13 +1099,18 @@ export function useShakaPlayer({
         try {
           await Promise.race([
             (async () => {
+              if (progressiveActiveRef.current) {
+                progressiveActiveRef.current = false
+                progressiveTriedRef.current = false
+                video.removeAttribute('src')
+                await player.attach(video)
+              }
               // Request fresh manifest with newly signed CDN URLs from main process
               await window.api.refreshManifest(videoId)
               if (disposed) return
 
               const sep = manifestUrl.includes('?') ? '&' : '?'
               const reloadStartAt = player.isLive() ? -2 : startAt
-              // Since refreshManifest already cached the fresh manifest, load directly with cache-buster
               await player.load(`${manifestUrl}${sep}_t=${Date.now()}`, reloadStartAt)
             })(),
             timeoutPromise
@@ -1131,35 +1133,16 @@ export function useShakaPlayer({
         reapplyAudioAfterLoad()
         await reapplyCaptionsAfterLoad()
 
-        // Reapply quality preferences
-        const targetHeight = selectedHeightRef.current
-        const prefQuality = preferredQualityRef.current
         const freshTracks = player.getVariantTracks()
         setVariantTracks(freshTracks)
 
-        if (targetHeight != null) {
-          const matching = pickVariant(freshTracks, (t) => t.height === targetHeight)
-          if (matching) {
-            player.configure({ abr: { enabled: false } } as unknown as shaka.extern.PlayerConfiguration)
-            player.selectVariantTrack(matching, true)
-          }
-        } else if (prefQuality === 'max') {
-          const best = pickVariant(
-            freshTracks.filter((t) => t.height != null),
-            undefined,
-            (a, b) => (b.height ?? 0) - (a.height ?? 0) || b.bandwidth - a.bandwidth
-          )
-          if (best) {
-            player.configure({ abr: { enabled: false } } as unknown as shaka.extern.PlayerConfiguration)
-            player.selectVariantTrack(best, true)
-          }
-        } else if (prefQuality !== 'auto' && Number(prefQuality) > 0) {
-          const matching = pickVariant(freshTracks, (t) => t.height === Number(prefQuality))
-          if (matching) {
-            player.configure({ abr: { enabled: false } } as unknown as shaka.extern.PlayerConfiguration)
-            player.selectVariantTrack(matching, true)
-          }
-        }
+        applyTrackPreferences(player, {
+          tracks: freshTracks,
+          selectedHeight: selectedHeightRef.current,
+          selectedAudioTier: selectedAudioTierRef.current,
+          preferredQuality: preferredQualityRef.current,
+          pickVariant
+        })
 
         try {
           if (player.isLive()) {
@@ -1232,11 +1215,15 @@ export function useShakaPlayer({
           data: { attempt, error: String(err) }
         })
         if (recoveryCount.current >= 3) {
-          failPermanently(err)
+          const switched = await tryProgressiveFallback(resumeAt)
+          if (!switched) failPermanently(err)
         } else {
           setStatusText(`Recovery attempt ${attempt} of 3 failed — retrying…`)
+          retryPending = true
           if (retryTimer) clearTimeout(retryTimer)
           retryTimer = setTimeout(() => {
+            retryTimer = null
+            retryPending = false
             if (!disposed && statusRef.current !== 'error') {
               void recoverPlayback(reason)
             }
@@ -1404,15 +1391,8 @@ export function useShakaPlayer({
     }
     player.addEventListener('buffering', onShakaBuffering)
     video.addEventListener('playing', clearBufferingWatchdog)
+    video.addEventListener('pause', clearBufferingWatchdog)
 
-    /**
-     * Keep the audio menu honest. Shaka can change the playing audio language on
-     * its own — the ABR manager re-decides on every quality switch, and a
-     * `selectVariantTrack()` repins the preference to whatever variant it was
-     * given. Without listening for that, the menu keeps its checkmark on a
-     * track that is no longer the one on screen, which is exactly the symptom
-     * this replaced: "the original is selected, but a different language plays".
-     */
     const onAudioMaybeChanged = (): void => {
       if (!disposed) reconcileAudioSelection()
     }
@@ -1430,67 +1410,7 @@ export function useShakaPlayer({
     player.addEventListener('audiotrackschanged', onAudioMaybeChanged)
     player.addEventListener('adaptation', onAdaptation)
 
-    const buildConfig = (forLive: boolean): shaka.extern.PlayerConfiguration =>
-      ({
-        streaming: {
-          rebufferingGoal: 2,
-          bufferingGoal: 30,
-          bufferBehind: 60,
-          returnToEndOfLiveWindowWhenOutside: true,
-          retryParameters: {
-            maxAttempts: 3,
-            baseDelay: 500,
-            backoffFactor: 2,
-            fuzzFactor: 0.5,
-            timeout: 8000
-          },
-          stallEnabled: true,
-          stallThreshold: 3,
-          stallSkip: 0.1,
-          // `failureCallback` is deliberately not used: it fires for the same
-          // critical failures as the `error` event, so wiring recovery to both
-          // would make every droppable live segment trigger two concurrent
-          // manifest reloads. `onPlayerError` is the single recovery entry point.
-          ...(forLive ? buildLiveStreamingConfig() : {})
-        },
-        manifest: {
-          retryParameters: {
-            maxAttempts: 4,
-            baseDelay: 300,
-            backoffFactor: 2,
-            fuzzFactor: 0.5,
-            timeout: 15000
-          },
-          // A live playlist is re-requested forever, so one bad response must
-          // not be escalated into a fatal manifest error.
-          ...(forLive ? { raiseFatalErrorOnManifestUpdateRequestFailure: false } : {}),
-          ...(forLive ? LIVE_MANIFEST_CONFIG : {})
-        },
-        abr: { enabled: true },
-        /**
-         * Declared *before* `load()` on purpose. Shaka seeds its adaptation set
-         * criteria from this and uses it for the very first variant decision,
-         * so the original dub is in place from the first frame rather than
-         * being patched in afterwards — which is what used to let whichever
-         * language the manifest happened to list first win the opening
-         * moments, and is the "sometimes" in this bug.
-         *
-         * The `role: ''` / `channelCount: 0` / `label: ''` fields matter: they
-         * mean "any rendition within this language", leaving Shaka free to
-         * pick the best audio bitrate for the bandwidth available.
-         */
-        preferredAudio: [
-          {
-            language: normLang(defaultLangRef.current),
-            role: '',
-            label: '',
-            channelCount: 0,
-            spatialAudio: false
-          }
-        ]
-      }) as unknown as shaka.extern.PlayerConfiguration
-
-    const config = buildConfig(isLive)
+    const config = buildShakaPlayerConfig(isLive, defaultLangRef.current)
 
     let proxyBase = ''
     try {
@@ -1499,122 +1419,10 @@ export function useShakaPlayer({
       /* ignore */
     }
 
-    const requestFilter: shaka.extern.RequestFilter = (_type, request) => {
-      if (!proxyBase) return
-      request.uris = request.uris.map((uri) => {
-        if (
-          (uri.includes('.googlevideo.com') || uri.includes('.youtube.com')) &&
-          !uri.startsWith(proxyBase)
-        ) {
-          const isSegment =
-            uri.includes('/sq/') ||
-            uri.includes('/file/seg.ts') ||
-            uri.includes('/seg.ts') ||
-            uri.includes('/govp/') ||
-            uri.includes('/goap/')
-          const isAudio = isAudioItagUrl(uri)
-          const ext =
-            uri.includes('.m3u8') && !isSegment
-              ? '.m3u8'
-              : isAudio
-                ? '.aac'
-                : uri.includes('.ts') || uri.includes('/seg.ts') || uri.includes('/sq/') || uri.includes('/govp/')
-                  ? '.ts'
-                  : ''
-          const proxiedUri = `${proxyBase}/media${ext}?u=${encodeURIComponent(uri)}`
-          appendPlayerDebugLog({
-            level: 'DEBUG',
-            subsystem: 'PROXY',
-            action: 'REWRITE_URI',
-            message: `Routing media request via local proxy (${ext || 'raw'})`,
-            trigger: 'shaka.Player RequestFilter',
-            nextStep: 'Dispatching HTTP request to local streaming proxy',
-            data: { ext, originalUri: uri.slice(0, 120) }
-          })
-          return proxiedUri
-        }
-        return uri
-      })
-    }
+    const requestFilter = createProxyRequestFilter(proxyBase)
     player.getNetworkingEngine()?.registerRequestFilter(requestFilter)
 
-    const responseFilter: shaka.extern.ResponseFilter = (type, response) => {
-      const rangeHeader =
-        response.originalRequest?.headers?.['Range'] ||
-        response.originalRequest?.headers?.['range']
-      if (!rangeHeader) return
-
-      const range = rangeHeader
-        .replace('bytes=', '')
-        .split('-')
-        .filter(Boolean)
-        .map((r) => parseInt(r, 10))
-      if (range.length !== 2 || Number.isNaN(range[0]) || Number.isNaN(range[1])) return
-
-      const expectedLength = range[1] - range[0] + 1
-      const data = response.data
-      const currentLength =
-        data instanceof ArrayBuffer
-          ? data.byteLength
-          : ArrayBuffer.isView(data)
-            ? data.byteLength
-            : 0
-
-      if (currentLength === expectedLength) return
-
-      // If upstream returned full content or larger buffer, slice it down to the requested range
-      if (currentLength > expectedLength) {
-        if (data instanceof ArrayBuffer) {
-          if (data.byteLength >= range[1] + 1) {
-            response.data = data.slice(range[0], range[1] + 1)
-            response.status = 206
-            return
-          } else if (data.byteLength >= expectedLength) {
-            response.data = data.slice(0, expectedLength)
-            response.status = 206
-            return
-          }
-        } else if (ArrayBuffer.isView(data)) {
-          if (data.byteLength >= range[1] + 1) {
-            response.data = new Uint8Array(
-              data.buffer,
-              data.byteOffset + range[0],
-              expectedLength
-            )
-            response.status = 206
-            return
-          } else if (data.byteLength >= expectedLength) {
-            response.data = new Uint8Array(
-              data.buffer,
-              data.byteOffset,
-              expectedLength
-            )
-            response.status = 206
-            return
-          }
-        }
-      }
-
-      // If response payload is truncated (less than requested range), signal a recoverable error to trigger a clean retry
-      appendPlayerDebugLog({
-        level: 'WARN',
-        subsystem: 'MEDIA',
-        action: 'RANGE_TRUNCATED',
-        message: `Response payload truncated: received ${currentLength}B, expected ${expectedLength}B (Range: ${rangeHeader})`,
-        trigger: 'shaka.Player ResponseFilter byte validation',
-        nextStep: 'Throwing shaka.util.Error(RECOVERABLE, NETWORK, BAD_HTTP_STATUS) to force segment retry',
-        data: { currentLength, expectedLength, rangeHeader, uri: response.uri }
-      })
-      throw new shaka.util.Error(
-        shaka.util.Error.Severity.RECOVERABLE,
-        shaka.util.Error.Category.NETWORK,
-        shaka.util.Error.Code.BAD_HTTP_STATUS,
-        response.uri,
-        response.status,
-        response.headers,
-        type
-      )
-    }
+    const responseFilter = createRangeResponseFilter()
     player.getNetworkingEngine()?.registerResponseFilter(responseFilter)
 
     void (async () => {
@@ -1822,7 +1630,7 @@ export function useShakaPlayer({
       player.removeEventListener('error', onPlayerError)
       player.removeEventListener('buffering', onShakaBuffering)
       player.removeEventListener('audiotrackschanged', onAudioMaybeChanged)
-      player.removeEventListener('adaptation', onAudioMaybeChanged)
+      player.removeEventListener('adaptation', onAdaptation)
       player.getNetworkingEngine()?.unregisterRequestFilter(requestFilter)
       player.getNetworkingEngine()?.unregisterResponseFilter(responseFilter)
       playerRef.current = null
@@ -1869,44 +1677,19 @@ export function useShakaPlayer({
     return () => window.clearInterval(id)
   }, [live])
 
-  // Watchdog
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      const video = videoRef.current
-      if (!video || statusRef.current !== 'ready') return
-      if (isRecoveringRef.current || recoveryActiveRef.current || recoveryCount.current >= 3) return
-      if (document.hidden || scrubbingRef.current) {
-        lastProgressRef.current = { t: video.currentTime, at: Date.now() }
-        return
-      }
-      if (video.paused && !video.seeking) {
-        lastProgressRef.current = { t: video.currentTime, at: Date.now() }
-        return
-      }
-      const now = Date.now()
-      const lp = lastProgressRef.current
-      const deltaT = Math.abs(video.currentTime - lp.t)
-      const elapsedMs = now - lp.at
-      if (deltaT > 0.15) {
-        lastProgressRef.current = { t: video.currentTime, at: now }
-        return
-      }
-      if (elapsedMs < 5_000) return
-      if (now - lastRecoveryRef.current < 6_000) return
-      console.warn(`[player] silent stall detected: frozen at ${video.currentTime.toFixed(1)}s for ${(elapsedMs / 1000).toFixed(1)}s`)
-      appendPlayerDebugLog({
-        level: 'WARN',
-        subsystem: 'WATCHDOG',
-        action: 'SILENT_STALL',
-        message: `Silent stall detected: playhead frozen at ${video.currentTime.toFixed(1)}s for ${(elapsedMs / 1000).toFixed(1)}s without pause or seek`,
-        trigger: 'Playhead progress watchdog interval (1000ms)',
-        nextStep: 'Triggering automatic stream recovery',
-        data: { currentTime: video.currentTime, elapsedMs, paused: video.paused, readyState: video.readyState }
-      })
-      void recoverPlaybackRef.current?.(`silent stall: frozen at ${video.currentTime.toFixed(1)}s for ${(elapsedMs / 1000).toFixed(0)}s`)
-    }, 1000)
-    return () => window.clearInterval(id)
-  }, [videoId, manifestUrl, scrubbingRef, videoRef])
+  usePlaybackWatchdog({
+    videoRef,
+    scrubbingRef,
+    videoId,
+    manifestUrl,
+    statusRef,
+    isRecoveringRef,
+    recoveryActiveRef,
+    recoveryCountRef: recoveryCount,
+    lastRecoveryRef,
+    lastProgressRef,
+    recoverPlaybackRef
+  })
 
   // Video listeners
   useEffect(() => {
@@ -2143,53 +1926,142 @@ export function useShakaPlayer({
     }
   }, [maybeSkip, scrubbingRef, videoRef])
 
+  const getStreamStats = useCallback((): StreamStatsSnapshot => {
+    const player = playerRef.current
+    const video = videoRef.current
+    const activeVariant = player?.getVariantTracks().find((t) => t.active)
+    const shakaStats = player?.getStats()
+    let bufferedAheadSec = 0
+    if (video) {
+      const t = video.currentTime
+      for (let i = 0; i < video.buffered.length; i++) {
+        const s = video.buffered.start(i)
+        const e = video.buffered.end(i)
+        if (t >= s - 0.1 && t <= e) {
+          bufferedAheadSec = Math.max(bufferedAheadSec, e - t)
+        }
+      }
+    }
+    const quality = video?.getVideoPlaybackQuality?.()
+    const resolution =
+      activeVariant?.width && activeVariant?.height
+        ? `${activeVariant.width}×${activeVariant.height}`
+        : video?.videoWidth && video?.videoHeight
+          ? `${video.videoWidth}×${video.videoHeight}`
+          : null
+
+    return {
+      mode: progressiveActiveRef.current
+        ? 'Progressive Fallback'
+        : player
+          ? 'DASH'
+          : 'Unknown',
+      resolution,
+      videoCodec: activeVariant?.videoCodec ?? null,
+      audioCodec: activeVariant?.audioCodec ?? null,
+      estimatedBandwidthKbps:
+        shakaStats?.estimatedBandwidth && Number.isFinite(shakaStats.estimatedBandwidth)
+          ? Math.round(shakaStats.estimatedBandwidth / 1000)
+          : null,
+      bufferedAheadSec: Number(bufferedAheadSec.toFixed(1)),
+      droppedFrames: quality?.droppedVideoFrames ?? shakaStats?.droppedFrames ?? 0,
+      decodedFrames: quality?.totalVideoFrames ?? shakaStats?.decodedFrames ?? 0
+    }
+  }, [videoRef])
+
   // Seconds behind the live edge, and whether that is close enough to still
   // read as "live". Derived rather than stored so it tracks `currentTime` at
   // `timeupdate` rate without a second timer.
   const behindLive = live && liveWindow ? Math.max(0, liveWindow.end - currentTime) : 0
 
-  return {
-    playerRef,
-    status,
-    errorMsg,
-    errorTitle,
-    errorCode,
-    dismissError,
-    retryPlayback,
-    busy,
-    statusText,
-    playing,
-    currentTime,
-    duration,
-    buffered,
-    live,
-    liveWindow,
-    behindLive,
-    atLiveEdge: live && behindLive <= LIVE_EDGE_TOLERANCE,
-    goToLive,
-    variantTracks,
-    selectedHeight,
-    selectedAudioTier,
-    audioTracks,
-    selectedAudioLang,
-    textTracks,
-    activeTextId,
-    textVisible,
-    activeTranslationLang,
-    captionsLoading,
-    audioLanguages,
-    audioTiers,
-    levelHeights,
-    isOriginalLanguage,
-    selectStream,
-    selectHeight,
-    selectAudioTier,
-    selectAudio,
-    selectCaption,
-    translateCaption,
-    togglePlay,
-    toggleCaptions,
-    seekTo,
-    seekBy
-  }
+  return useMemo(
+    () => ({
+      playerRef,
+      status,
+      errorMsg,
+      errorTitle,
+      errorCode,
+      dismissError,
+      retryPlayback,
+      busy,
+      statusText,
+      playing,
+      currentTime,
+      duration,
+      buffered,
+      live,
+      liveWindow,
+      behindLive,
+      atLiveEdge: live && behindLive <= LIVE_EDGE_TOLERANCE,
+      goToLive,
+      variantTracks,
+      selectedHeight,
+      selectedAudioTier,
+      audioTracks,
+      selectedAudioLang,
+      textTracks,
+      activeTextId,
+      textVisible,
+      activeTranslationLang,
+      captionsLoading,
+      audioLanguages,
+      audioTiers,
+      levelHeights,
+      isOriginalLanguage,
+      selectStream,
+      selectHeight,
+      selectAudioTier,
+      selectAudio,
+      selectCaption,
+      translateCaption,
+      togglePlay,
+      toggleCaptions,
+      seekTo,
+      seekBy,
+      getStreamStats
+    }),
+    [
+      status,
+      errorMsg,
+      errorTitle,
+      errorCode,
+      dismissError,
+      retryPlayback,
+      busy,
+      statusText,
+      playing,
+      currentTime,
+      duration,
+      buffered,
+      live,
+      liveWindow,
+      behindLive,
+      goToLive,
+      variantTracks,
+      selectedHeight,
+      selectedAudioTier,
+      audioTracks,
+      selectedAudioLang,
+      textTracks,
+      activeTextId,
+      textVisible,
+      activeTranslationLang,
+      captionsLoading,
+      audioLanguages,
+      audioTiers,
+      levelHeights,
+      isOriginalLanguage,
+      selectStream,
+      selectHeight,
+      selectAudioTier,
+      selectAudio,
+      selectCaption,
+      translateCaption,
+      togglePlay,
+      toggleCaptions,
+      seekTo,
+      seekBy,
+      getStreamStats
+    ]
+  )
 }

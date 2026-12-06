@@ -14,12 +14,14 @@ import type {
 import {
   absUrl,
   classifyChannelTexts,
+  detectStreamFlags,
   hasMusicBadge,
   lockupAuthor,
   lockupBadges,
   lockupRows,
   parseCompactCount,
   parseDurationText,
+  parsePublishedTimestamp,
   pickThumbnail,
   splitReleaseByline,
   text
@@ -141,32 +143,13 @@ export function toSummary(
     }
   }
 
-  const isLive = Boolean(v.is_live)
-  const isPremiere = Boolean(
-    (v as any).is_premiere ||
-    (v as any).badges?.some((b: any) => /premiere/i.test(text(b?.label ?? b?.text))) ||
-    /premiered?/i.test(viText) ||
-    /premiered?/i.test(published ?? '')
-  )
-  const isStreamed = Boolean(
-    !isLive && (
-      /streamed/i.test(viText) ||
-      /streamed/i.test(published ?? '') ||
-      /streamed/i.test(v.accessibility_label ?? '') ||
-      (v as any).badges?.some((b: any) => /streamed/i.test(text(b?.label ?? b?.text)))
-    )
-  )
-
-  let publishTimestamp: number | null = null
-  if (published) {
-    const dateMatch = published.match(
-      /(?:streamed(?: live)?|premiered)?\s*(?:on\s+)?([A-Za-z]+ \d{1,2}, \d{4}|\d{4}-\d{2}-\d{2})/i
-    )
-    if (dateMatch) {
-      const parsed = Date.parse(dateMatch[1])
-      if (!Number.isNaN(parsed)) publishTimestamp = parsed
-    }
-  }
+  const { isLive, isPremiere, isStreamed } = detectStreamFlags({
+    isLive: Boolean(v.is_live),
+    isPremiere: Boolean((v as { is_premiere?: unknown }).is_premiere),
+    textCandidates: [viText, published, v.accessibility_label],
+    badges: (v as { badges?: unknown[] }).badges
+  })
+  const publishTimestamp = parsePublishedTimestamp(published)
 
   return {
     videoId,
@@ -314,31 +297,12 @@ export function toLockupVideo(
     }
   }
 
-  const isLive = Boolean(durationBadge && /live/i.test(durationBadge))
-  const isPremiere = Boolean(
-    badges.some((b) => /premiere/i.test(b)) ||
-    (node as any).metadata?.badges?.some((b: any) => /premiere/i.test(text(b))) ||
-    rows.some((r) => r.some((part) => /premiered?/i.test(part))) ||
-    /premiered?/i.test(published ?? '')
-  )
-  const isStreamed = Boolean(
-    !isLive && (
-      rows.some((r) => r.some((part) => /streamed/i.test(part))) ||
-      /streamed/i.test(published ?? '') ||
-      badges.some((b) => /streamed/i.test(b))
-    )
-  )
-
-  let publishTimestamp: number | null = null
-  if (published) {
-    const dateMatch = published.match(
-      /(?:streamed(?: live)?|premiered)?\s*(?:on\s+)?([A-Za-z]+ \d{1,2}, \d{4}|\d{4}-\d{2}-\d{2})/i
-    )
-    if (dateMatch) {
-      const parsed = Date.parse(dateMatch[1])
-      if (!Number.isNaN(parsed)) publishTimestamp = parsed
-    }
-  }
+  const { isLive, isPremiere, isStreamed } = detectStreamFlags({
+    isLive: Boolean(durationBadge && /live/i.test(durationBadge)),
+    textCandidates: [...rows.flat(), published],
+    badges: [...badges, ...((node as { metadata?: { badges?: unknown[] } }).metadata?.badges ?? [])]
+  })
+  const publishTimestamp = parsePublishedTimestamp(published)
 
   return {
     videoId: node.content_id,

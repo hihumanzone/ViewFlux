@@ -1,16 +1,26 @@
-import { useCallback, useEffect, useState } from 'react'
-import { Icon } from '../components/Icons'
+import { useCallback, useRef, useState } from 'react'
+import { Icon, type IconName } from '../components/Icons'
+import { Collapsible } from '../components/Collapsible'
 import { SelectField, type SelectOption } from '../components/SelectField'
 import { SliderField } from '../components/SliderField'
 import { SubtitleStyleControls } from '../components/SubtitleStyleControls'
-import { useApp } from '../state/AppContext'
 import { Switch } from '../components/Switch'
+import { PoTokenCard } from '../components/settings/PoTokenCard'
+import { SettingRow, SettingsCard } from '../components/settings/SettingsSection'
+import {
+  useDataStatus,
+  useFeedback,
+  useHistory,
+  usePlaylists,
+  useSearchHistory,
+  useSettings,
+  useUpdater
+} from '../state/AppContext'
 import {
   ACCENTS,
   SPONSOR_CATEGORIES,
   type Settings,
-  type ReduceMotionSetting,
-  type PoTokenStatus
+  type ReduceMotionSetting
 } from '../../../shared/types'
 import { DEFAULT_SUBTITLE_STYLE } from '../../../shared/subtitles'
 import { PLAYBACK_SPEEDS as SPEEDS } from '../../../shared/media'
@@ -18,11 +28,16 @@ import { APP_VERSION_LABEL } from '../../../shared/appInfo'
 import { formatExact } from '../lib/format'
 import { scrollPageToTop } from '../lib/scroll'
 
-/**
- * `auto` follows the bandwidth, `max` picks the highest variant the manifest
- * offers, and the rest are hard ceilings the player targets directly.
- */
-const QUALITIES: Settings['preferredQuality'][] = ['auto', 'max', '2160', '1440', '1080', '720', '480', '360']
+const QUALITIES: Settings['preferredQuality'][] = [
+  'auto',
+  'max',
+  '2160',
+  '1440',
+  '1080',
+  '720',
+  '480',
+  '360'
+]
 const WATCH_LIMITS = [100, 250, 500, 1000, 2500, 5000]
 const SEARCH_LIMITS = [25, 50, 100, 200, 500]
 
@@ -32,16 +47,17 @@ const REDUCE_MOTION_OPTIONS: SelectOption<ReduceMotionSetting>[] = [
   { value: 'off', label: 'Off', hint: 'Full motion' }
 ]
 
-const PO_TOKEN_MODE_OPTIONS: SelectOption<Settings['poTokenMode']>[] = [
-  { value: 'auto', label: 'Automatic (Built-in BotGuard)', hint: 'Authentic Chromium VM' },
-  { value: 'external', label: 'External Provider', hint: 'HTTP server (BgUtils / yt-dlp)' },
-  { value: 'manual', label: 'Manual Override', hint: 'Custom token & visitor data' },
-  { value: 'disabled', label: 'Disabled', hint: 'Cold-start tokens only' }
-]
+type SettingsCategory =
+  | 'all'
+  | 'playback'
+  | 'appearance'
+  | 'subtitles'
+  | 'integrations'
+  | 'history'
+  | 'backup'
+  | 'about'
 
-type SettingsCategory = 'all' | 'playback' | 'appearance' | 'subtitles' | 'integrations' | 'history' | 'backup' | 'about'
-
-const SETTINGS_CATEGORIES: { id: SettingsCategory; label: string; icon: Parameters<typeof Icon>[0]['name'] }[] = [
+const SETTINGS_CATEGORIES: { id: SettingsCategory; label: string; icon: IconName }[] = [
   { id: 'all', label: 'All', icon: 'grid' },
   { id: 'playback', label: 'Playback', icon: 'play_arrow' },
   { id: 'appearance', label: 'Appearance', icon: 'palette' },
@@ -52,122 +68,41 @@ const SETTINGS_CATEGORIES: { id: SettingsCategory; label: string; icon: Paramete
   { id: 'about', label: 'About', icon: 'info' }
 ]
 
-function Row({
-  icon,
-  label,
-  hint,
-  children
-}: {
-  icon?: Parameters<typeof Icon>[0]['name']
-  label: string
-  hint?: string
-  children?: React.ReactNode
-}): React.JSX.Element {
-  return (
-    <div className="setting">
-      <div className="setting__text">
-        <div className="setting__label">
-          {icon && (
-            <span className="setting__icon">
-              <Icon name={icon} size={20} />
-            </span>
-          )}
-          {label}
-        </div>
-        {hint && <div className="setting__hint">{hint}</div>}
-      </div>
-      {children && <div className="setting__control">{children}</div>}
-    </div>
-  )
-}
-
 export function SettingsPage(): React.JSX.Element {
-  const {
-    settings,
-    searchHistory,
-    history,
-    playlists,
-    saveSettings,
-    clearSearchHistory,
-    refreshHistory,
-    confirm,
-    toast,
-    systemPrefersReducedMotion,
-    updaterStatus,
-    checkForUpdates,
-    installUpdate,
-    exportData,
-    importData
-  } = useApp()
+  const { settings, systemPrefersReducedMotion, saveSettings } = useSettings()
+  const { searchHistory, clearSearchHistory } = useSearchHistory()
+  const { history, refreshHistory } = useHistory()
+  const { playlists } = usePlaylists()
+  const { confirm, toast } = useFeedback()
+  const { updaterStatus, checkForUpdates, installUpdate } = useUpdater()
+  const { exportData, importData } = useDataStatus()
 
   const [activeCategory, setActiveCategory] = useState<SettingsCategory>('all')
-  const [potStatus, setPotStatus] = useState<PoTokenStatus | null>(null)
-  const [potTesting, setPotTesting] = useState(false)
-  const [potTestResult, setPotTestResult] = useState<{
-    success: boolean
-    message: string
-    token?: string
-  } | null>(null)
-  const [tokenCopied, setTokenCopied] = useState(false)
-  const [potRefreshing, setPotRefreshing] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const loadPotStatus = useCallback(async () => {
-    try {
-      const status = await window.api.getPoTokenStatus()
-      setPotStatus(status)
-    } catch {
-      // ignore
-    }
-  }, [])
+  const savePatch = useCallback(
+    async (patch: Partial<Settings>, announce = true) => {
+      await saveSettings({ ...settings, ...patch })
+      if (announce) toast('Settings saved')
+    },
+    [settings, saveSettings, toast]
+  )
 
-  useEffect(() => {
-    void loadPotStatus()
-  }, [loadPotStatus])
-
-  const handleTestPoToken = async (): Promise<void> => {
-    setPotTesting(true)
-    setPotTestResult(null)
-    setTokenCopied(false)
-    try {
-      const res = await window.api.testPoToken()
-      setPotTestResult({
-        success: true,
-        message: `Minted token (${res.token.length} chars) via ${res.source} in ${res.durationMs}ms`,
-        token: res.token
-      })
-      await loadPotStatus()
-    } catch (err) {
-      setPotTestResult({
-        success: false,
-        message: `Failed: ${(err as Error).message || String(err)}`
-      })
-    } finally {
-      setPotTesting(false)
-    }
+  const update = (patch: Partial<Settings>): void => {
+    void savePatch(patch, true)
   }
 
-  const handleCopyToken = async (token: string): Promise<void> => {
-    try {
-      await navigator.clipboard.writeText(token)
-      setTokenCopied(true)
-      toast('PO Token copied to clipboard')
-      setTimeout(() => setTokenCopied(false), 2000)
-    } catch {
-      toast('Failed to copy token')
-    }
+  const updateQuietly = (patch: Partial<Settings>): void => {
+    void savePatch(patch, false)
   }
 
-  const handleRefreshPoToken = async (): Promise<void> => {
-    setPotRefreshing(true)
-    try {
-      await window.api.refreshPoToken()
-      toast('PO Token refreshed')
-      await loadPotStatus()
-    } catch (err) {
-      toast(`Refresh failed: ${(err as Error).message || String(err)}`)
-    } finally {
-      setPotRefreshing(false)
-    }
+  const toggleCategory = (id: string): void => {
+    update({
+      sponsorCategories: {
+        ...settings.sponsorCategories,
+        [id]: !settings.sponsorCategories[id]
+      }
+    })
   }
 
   const handleExport = async (): Promise<void> => {
@@ -218,32 +153,6 @@ export function SettingsPage(): React.JSX.Element {
     }
   }
 
-  /**
-   * Persist a change and confirm it once. Used for one-shot controls (switches,
-   * chips, dropdowns).
-   */
-  const update = (patch: Partial<Settings>): void => {
-    void saveSettings({ ...settings, ...patch }).then(() => toast('Settings saved'))
-  }
-
-  /**
-   * Persist a change without a toast. Sliders call this for every step of a
-   * drag; the matching `onCommit` (on release) raises a single toast, so a
-   * drag can no longer flood the screen with "Settings saved" notifications.
-   */
-  const updateQuietly = (patch: Partial<Settings>): void => {
-    void saveSettings({ ...settings, ...patch })
-  }
-
-  const toggleCategory = (id: string): void => {
-    update({
-      sponsorCategories: {
-        ...settings.sponsorCategories,
-        [id]: !settings.sponsorCategories[id]
-      }
-    })
-  }
-
   const clearSearches = async (): Promise<void> => {
     const ok = await confirm('Clear your search history?', {
       confirmLabel: 'Clear all',
@@ -265,9 +174,8 @@ export function SettingsPage(): React.JSX.Element {
     toast('Watch history cleared')
   }
 
-  const matchesCategory = (cat: SettingsCategory): boolean => {
-    return activeCategory === 'all' || activeCategory === cat
-  }
+  const matchesCategory = (cat: SettingsCategory): boolean =>
+    activeCategory === 'all' || activeCategory === cat
 
   return (
     <div className="page">
@@ -278,7 +186,6 @@ export function SettingsPage(): React.JSX.Element {
         </div>
       </div>
 
-      {/* Category Pills Navigation */}
       <div className="settings-nav" role="tablist" aria-label="Settings categories">
         {SETTINGS_CATEGORIES.map((cat) => (
           <button
@@ -299,19 +206,13 @@ export function SettingsPage(): React.JSX.Element {
       </div>
 
       <div key={activeCategory} className="settings animate-page">
-        {/* ---- Playback Card ---- */}
         {matchesCategory('playback') && (
-          <section className="settings-card">
-            <div className="settings-card__header">
-              <div className="settings-card__icon-badge">
-                <Icon name="play_arrow" size={20} />
-              </div>
-              <div className="settings-card__titles">
-                <div className="settings-card__title">Playback & Audio</div>
-                <div className="settings-card__subtitle">Default quality, speed, volume, and playback behaviors.</div>
-              </div>
-            </div>
-            <Row label="Preferred quality" hint="Applies to newly opened videos.">
+          <SettingsCard
+            icon="play_arrow"
+            title="Playback & Audio"
+            subtitle="Default quality, speed, volume, and playback behaviors."
+          >
+            <SettingRow label="Preferred quality" hint="Applies to newly opened videos.">
               <SelectField
                 value={settings.preferredQuality}
                 options={QUALITIES.map((q) => ({
@@ -320,15 +221,15 @@ export function SettingsPage(): React.JSX.Element {
                 }))}
                 onSelect={(preferredQuality) => update({ preferredQuality })}
               />
-            </Row>
-            <Row label="Default playback speed" hint="Videos open at this speed.">
+            </SettingRow>
+            <SettingRow label="Default playback speed" hint="Videos open at this speed.">
               <SelectField
                 value={settings.preferredSpeed}
                 options={SPEEDS.map((s) => ({ value: s, label: s === 1 ? 'Normal' : `${s}×` }))}
                 onSelect={(preferredSpeed) => update({ preferredSpeed })}
               />
-            </Row>
-            <Row
+            </SettingRow>
+            <SettingRow
               label="Default volume"
               hint="Type a value or drag the slider. Anything above 100% uses the volume booster."
             >
@@ -343,15 +244,15 @@ export function SettingsPage(): React.JSX.Element {
                 onChange={(percent) => updateQuietly({ defaultVolume: percent / 100 })}
                 onCommit={() => toast('Settings saved')}
               />
-            </Row>
-            <Row label="Autoplay in playlists" hint="Automatically play the next video in a playlist.">
+            </SettingRow>
+            <SettingRow label="Autoplay in playlists" hint="Automatically play the next video in a playlist.">
               <Switch
                 on={settings.autoplayPlaylists}
                 label="Autoplay in playlists"
                 onClick={() => update({ autoplayPlaylists: !settings.autoplayPlaylists })}
               />
-            </Row>
-            <Row
+            </SettingRow>
+            <SettingRow
               label="Loop videos by default"
               hint="Automatically replay each video from the beginning when it finishes."
             >
@@ -360,266 +261,38 @@ export function SettingsPage(): React.JSX.Element {
                 label="Loop videos by default"
                 onClick={() => update({ loopByDefault: !settings.loopByDefault })}
               />
-            </Row>
-            <Row label="Preserve pitch" hint="Keep audio pitch when changing playback speed.">
+            </SettingRow>
+            <SettingRow label="Preserve pitch" hint="Keep audio pitch when changing playback speed.">
               <Switch
                 on={settings.preservePitch}
                 label="Preserve pitch"
                 onClick={() => update({ preservePitch: !settings.preservePitch })}
               />
-            </Row>
-            <Row
-              label="Skip silence"
-              hint="Automatically fast-forward through silent passages."
-            >
+            </SettingRow>
+            <SettingRow label="Skip silence" hint="Automatically fast-forward through silent passages.">
               <Switch
                 on={settings.skipSilence}
                 label="Skip silence"
                 onClick={() => update({ skipSilence: !settings.skipSilence })}
               />
-            </Row>
-          </section>
+            </SettingRow>
+          </SettingsCard>
         )}
 
-        {/* ---- Playback Integrity & PO Token Card ---- */}
         {matchesCategory('playback') && (
-          <section className="settings-card">
-            <div className="settings-card__header">
-              <div className="settings-card__icon-badge">
-                <Icon name="shield" size={20} />
-              </div>
-              <div className="settings-card__titles">
-                <div className="settings-card__title">Playback Integrity & PO Token</div>
-                <div className="settings-card__subtitle">
-                  Proof-of-Origin (PO) tokens attest player authenticity, preventing 403 Forbidden errors on YouTube video streams.
-                </div>
-              </div>
-            </div>
-
-            <Row
-              label="PO Token Provider"
-              hint="Select how Proof-of-Origin attestation tokens are acquired."
-            >
-              <SelectField
-                value={settings.poTokenMode}
-                options={PO_TOKEN_MODE_OPTIONS}
-                onSelect={(poTokenMode) => update({ poTokenMode })}
-              />
-            </Row>
-
-            {settings.poTokenMode === 'external' && (
-              <Row
-                label="External Provider URL"
-                hint="HTTP address of a running BgUtils or yt-dlp PO Token server (e.g. http://127.0.0.1:4416)."
-              >
-                <div style={{ display: 'flex', gap: '8px', width: '100%', maxWidth: '320px' }}>
-                  <input
-                    type="url"
-                    className="input input--sm"
-                    placeholder="http://127.0.0.1:4416"
-                    value={settings.externalPoTokenUrl || ''}
-                    onChange={(e) => updateQuietly({ externalPoTokenUrl: e.target.value })}
-                    onBlur={() => update({ externalPoTokenUrl: settings.externalPoTokenUrl })}
-                  />
-                </div>
-              </Row>
-            )}
-
-            {settings.poTokenMode === 'manual' && (
-              <>
-                <Row
-                  label="Manual PO Token"
-                  hint="A valid base64/websafe PO Token string obtained from a web session."
-                >
-                  <div style={{ display: 'flex', gap: '8px', width: '100%', maxWidth: '320px' }}>
-                    <input
-                      type="text"
-                      className="input input--sm"
-                      placeholder="PO Token string..."
-                      value={settings.manualPoToken || ''}
-                      onChange={(e) => updateQuietly({ manualPoToken: e.target.value })}
-                      onBlur={() => update({ manualPoToken: settings.manualPoToken })}
-                    />
-                  </div>
-                </Row>
-                <Row
-                  label="Manual Visitor Data"
-                  hint="The visitorData string matching the manual PO Token."
-                >
-                  <div style={{ display: 'flex', gap: '8px', width: '100%', maxWidth: '320px' }}>
-                    <input
-                      type="text"
-                      className="input input--sm"
-                      placeholder="VisitorData (e.g. Cgt...)"
-                      value={settings.manualVisitorData || ''}
-                      onChange={(e) => updateQuietly({ manualVisitorData: e.target.value })}
-                      onBlur={() => update({ manualVisitorData: settings.manualVisitorData })}
-                    />
-                  </div>
-                </Row>
-              </>
-            )}
-
-            <div
-              className="setting setting--column"
-              style={{
-                background: 'var(--surface-1)',
-                borderRadius: 'var(--r-md)',
-                marginTop: '8px',
-                padding: '16px'
-              }}
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  width: '100%'
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <span style={{ fontSize: '13px', fontWeight: 700, color: 'var(--on-surface)' }}>
-                    Runtime Status:
-                  </span>
-                  <span
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      padding: '2px 8px',
-                      borderRadius: 'var(--r-full)',
-                      fontSize: '11px',
-                      fontWeight: 700,
-                      textTransform: 'uppercase',
-                      background: potStatus?.healthy
-                        ? 'color-mix(in srgb, #22c55e 20%, transparent)'
-                        : 'color-mix(in srgb, #f59e0b 20%, transparent)',
-                      color: potStatus?.healthy ? '#22c55e' : '#f59e0b'
-                    }}
-                  >
-                    {potStatus?.healthy ? 'Healthy & Active' : 'Standby / Fallback'}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <button
-                    type="button"
-                    className="btn btn--tonal btn--sm"
-                    disabled={potTesting}
-                    onClick={() => void handleTestPoToken()}
-                  >
-                    <Icon name="play_arrow" size={16} />
-                    {potTesting ? 'Minting...' : 'Test Mint'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn--tonal btn--sm"
-                    disabled={potRefreshing}
-                    onClick={() => void handleRefreshPoToken()}
-                  >
-                    <Icon name="refresh" size={16} />
-                    {potRefreshing ? 'Refreshing...' : 'Refresh'}
-                  </button>
-                </div>
-              </div>
-
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
-                  gap: '12px',
-                  marginTop: '6px',
-                  fontSize: '12px',
-                  color: 'var(--on-surface-variant)'
-                }}
-              >
-                <div>
-                  <span style={{ display: 'block', opacity: 0.7 }}>Active Provider</span>
-                  <strong style={{ color: 'var(--on-surface)', fontSize: '14px' }}>
-                    {potStatus?.activeProvider ?? 'None'}
-                  </strong>
-                </div>
-                <div>
-                  <span style={{ display: 'block', opacity: 0.7 }}>Tokens Minted</span>
-                  <strong style={{ color: 'var(--on-surface)', fontSize: '14px' }}>
-                    {potStatus?.mintedCount ?? 0}
-                  </strong>
-                </div>
-                <div>
-                  <span style={{ display: 'block', opacity: 0.7 }}>Integrity Token</span>
-                  <strong style={{ color: 'var(--on-surface)', fontSize: '14px' }}>
-                    {potStatus?.hasIntegrityToken ? 'Acquired' : 'Pending'}
-                  </strong>
-                </div>
-                <div>
-                  <span style={{ display: 'block', opacity: 0.7 }}>Token TTL Expiry</span>
-                  <strong style={{ color: 'var(--on-surface)', fontSize: '14px' }}>
-                    {potStatus?.expiresAt ? new Date(potStatus.expiresAt).toLocaleTimeString() : 'N/A'}
-                  </strong>
-                </div>
-              </div>
-
-              {potStatus?.lastError && (
-                <div
-                  style={{
-                    marginTop: '8px',
-                    padding: '6px 10px',
-                    borderRadius: 'var(--r-sm)',
-                    background: 'color-mix(in srgb, #ef4444 15%, transparent)',
-                    color: '#ef4444',
-                    fontSize: '12px'
-                  }}
-                >
-                  {potStatus.lastError}
-                </div>
-              )}
-
-              {potTestResult && (
-                <div
-                  style={{
-                    marginTop: '8px',
-                    padding: '8px 12px',
-                    borderRadius: 'var(--r-sm)',
-                    background: potTestResult.success
-                      ? 'color-mix(in srgb, #22c55e 15%, transparent)'
-                      : 'color-mix(in srgb, #ef4444 15%, transparent)',
-                    color: potTestResult.success ? '#22c55e' : '#ef4444',
-                    fontSize: '12px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '8px',
-                    flexWrap: 'wrap'
-                  }}
-                >
-                  <span style={{ wordBreak: 'break-all' }}>{potTestResult.message}</span>
-                  {potTestResult.token && (
-                    <button
-                      type="button"
-                      className="btn btn--tonal btn--sm"
-                      style={{ height: '26px', fontSize: '11px', padding: '0 8px' }}
-                      onClick={() => void handleCopyToken(potTestResult.token!)}
-                    >
-                      <Icon name={tokenCopied ? 'check' : 'copy'} size={14} />
-                      {tokenCopied ? 'Copied' : 'Copy Token'}
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          </section>
+          <PoTokenCard
+            settings={settings}
+            onSavePatch={(patch) => savePatch(patch, true)}
+            toast={toast}
+          />
         )}
 
-        {/* ---- Appearance Card ---- */}
         {matchesCategory('appearance') && (
-          <section className="settings-card">
-            <div className="settings-card__header">
-              <div className="settings-card__icon-badge">
-                <Icon name="palette" size={20} />
-              </div>
-              <div className="settings-card__titles">
-                <div className="settings-card__title">Appearance & Motion</div>
-                <div className="settings-card__subtitle">Theme colors, motion physics, and default content layouts.</div>
-              </div>
-            </div>
+          <SettingsCard
+            icon="palette"
+            title="Appearance & Motion"
+            subtitle="Theme colors, motion physics, and default content layouts."
+          >
             <div className="setting setting--column setting--accent-palette">
               <div className="setting__text">
                 <div className="setting__label">Accent color</div>
@@ -643,7 +316,7 @@ export function SettingsPage(): React.JSX.Element {
                 ))}
               </div>
             </div>
-            <Row
+            <SettingRow
               label="Reduce motion"
               hint={
                 settings.reduceMotion === 'system'
@@ -665,8 +338,8 @@ export function SettingsPage(): React.JSX.Element {
                   })
                 }
               />
-            </Row>
-            <Row
+            </SettingRow>
+            <SettingRow
               label="Default content layout"
               hint="Global display preference for videos and playlists across the app. Each section can also be toggled individually."
             >
@@ -678,23 +351,17 @@ export function SettingsPage(): React.JSX.Element {
                 ]}
                 onSelect={(defaultViewMode) => update({ defaultViewMode })}
               />
-            </Row>
-          </section>
+            </SettingRow>
+          </SettingsCard>
         )}
 
-        {/* ---- Subtitles Card ---- */}
         {matchesCategory('subtitles') && (
-          <section className="settings-card">
-            <div className="settings-card__header">
-              <div className="settings-card__icon-badge">
-                <Icon name="captions" size={20} />
-              </div>
-              <div className="settings-card__titles">
-                <div className="settings-card__title">Subtitles & Captions</div>
-                <div className="settings-card__subtitle">Auto-caption preferences and typography styling.</div>
-              </div>
-            </div>
-            <Row
+          <SettingsCard
+            icon="captions"
+            title="Subtitles & Captions"
+            subtitle="Auto-caption preferences and typography styling."
+          >
+            <SettingRow
               label="Always show subtitles"
               hint="Turn on the first available caption track by default."
             >
@@ -703,7 +370,7 @@ export function SettingsPage(): React.JSX.Element {
                 label="Always show subtitles"
                 onClick={() => update({ alwaysShowCaptions: !settings.alwaysShowCaptions })}
               />
-            </Row>
+            </SettingRow>
             <div className="setting setting--column setting--caption-card">
               <div className="setting__text">
                 <div className="setting__label">Caption appearance</div>
@@ -719,22 +386,16 @@ export function SettingsPage(): React.JSX.Element {
                 onCommit={() => toast('Settings saved')}
               />
             </div>
-          </section>
+          </SettingsCard>
         )}
 
-        {/* ---- Integrations Card ---- */}
         {matchesCategory('integrations') && (
-          <section className="settings-card">
-            <div className="settings-card__header">
-              <div className="settings-card__icon-badge">
-                <Icon name="speed" size={20} />
-              </div>
-              <div className="settings-card__titles">
-                <div className="settings-card__title">Integrations & Community APIs</div>
-                <div className="settings-card__subtitle">Community-powered SponsorBlock skipping and Return YouTube Dislike metrics.</div>
-              </div>
-            </div>
-            <Row
+          <SettingsCard
+            icon="speed"
+            title="Integrations & Community APIs"
+            subtitle="Community-powered SponsorBlock skipping and Return YouTube Dislike metrics."
+          >
+            <SettingRow
               label="Show dislike count"
               hint="Displays YouTube dislikes and rating percentages powered by the Return YouTube Dislike API."
             >
@@ -743,8 +404,8 @@ export function SettingsPage(): React.JSX.Element {
                 label="Show dislike count"
                 onClick={() => update({ showDislikes: !settings.showDislikes })}
               />
-            </Row>
-            <Row
+            </SettingRow>
+            <SettingRow
               label="Enable SponsorBlock"
               hint="Highlights and lets you skip sponsored, promotional, and filler segments."
             >
@@ -753,19 +414,23 @@ export function SettingsPage(): React.JSX.Element {
                 label="Enable SponsorBlock"
                 onClick={() => update({ sponsorBlockEnabled: !settings.sponsorBlockEnabled })}
               />
-            </Row>
-            <Row
+            </SettingRow>
+            <SettingRow
               label="Skip automatically"
               hint="Jump past enabled segments during playback. You can undo each skip at any time."
+              disabled={!settings.sponsorBlockEnabled}
             >
               <Switch
                 on={settings.autoSkip}
+                disabled={!settings.sponsorBlockEnabled}
                 label="Skip automatically"
                 onClick={() => update({ autoSkip: !settings.autoSkip })}
               />
-            </Row>
+            </SettingRow>
             <div className="settings-section__subheading">Categories to skip</div>
-            <div className="category-grid">
+            <div
+              className={`category-grid${!settings.sponsorBlockEnabled ? ' category-grid--disabled' : ''}`}
+            >
               {SPONSOR_CATEGORIES.map((category) => {
                 const on = Boolean(settings.sponsorCategories[category.id])
                 return (
@@ -775,6 +440,7 @@ export function SettingsPage(): React.JSX.Element {
                     className="category-row"
                     role="checkbox"
                     aria-checked={on}
+                    disabled={!settings.sponsorBlockEnabled}
                     onClick={() => toggleCategory(category.id)}
                   >
                     <span className={`checkbox${on ? ' checkbox--on' : ''}`}>
@@ -785,22 +451,16 @@ export function SettingsPage(): React.JSX.Element {
                 )
               })}
             </div>
-          </section>
+          </SettingsCard>
         )}
 
-        {/* ---- History Card ---- */}
         {matchesCategory('history') && (
-          <section className="settings-card">
-            <div className="settings-card__header">
-              <div className="settings-card__icon-badge">
-                <Icon name="history" size={20} />
-              </div>
-              <div className="settings-card__titles">
-                <div className="settings-card__title">History & Privacy</div>
-                <div className="settings-card__subtitle">Local watch progress, playback resume points, and search history limits.</div>
-              </div>
-            </div>
-            <Row
+          <SettingsCard
+            icon="history"
+            title="History & Privacy"
+            subtitle="Local watch progress, playback resume points, and search history limits."
+          >
+            <SettingRow
               label="Save watch history"
               hint="Remember what you watched so you can resume where you left off."
             >
@@ -809,19 +469,24 @@ export function SettingsPage(): React.JSX.Element {
                 label="Save watch history"
                 onClick={() => update({ saveWatchHistory: !settings.saveWatchHistory })}
               />
-            </Row>
-            <Row label="Watch history limit" hint="Maximum number of videos to keep in history.">
+            </SettingRow>
+            <SettingRow
+              label="Watch history limit"
+              hint="Maximum number of videos to keep in history."
+              disabled={!settings.saveWatchHistory}
+            >
               <SelectField
                 value={settings.maxWatchHistory || 500}
+                disabled={!settings.saveWatchHistory}
                 options={WATCH_LIMITS.map((limit) => ({
                   value: limit,
                   label: `${limit} videos`
                 }))}
                 onSelect={(maxWatchHistory) => update({ maxWatchHistory })}
               />
-            </Row>
-            {settings.saveWatchHistory && history.length > 0 && (
-              <Row
+            </SettingRow>
+            <Collapsible open={settings.saveWatchHistory && history.length > 0} durationMs={220}>
+              <SettingRow
                 label="Watch history storage"
                 hint={`${formatExact(history.length)} ${history.length === 1 ? 'video' : 'videos'} recorded.`}
               >
@@ -829,9 +494,9 @@ export function SettingsPage(): React.JSX.Element {
                   <Icon name="delete" size={16} />
                   Clear history
                 </button>
-              </Row>
-            )}
-            <Row
+              </SettingRow>
+            </Collapsible>
+            <SettingRow
               label="Save search history"
               hint="Recent searches appear on the search page for quick reuse."
             >
@@ -840,19 +505,24 @@ export function SettingsPage(): React.JSX.Element {
                 label="Save search history"
                 onClick={() => update({ saveSearchHistory: !settings.saveSearchHistory })}
               />
-            </Row>
-            <Row label="Search history limit" hint="Maximum number of recent queries to remember.">
+            </SettingRow>
+            <SettingRow
+              label="Search history limit"
+              hint="Maximum number of recent queries to remember."
+              disabled={!settings.saveSearchHistory}
+            >
               <SelectField
                 value={settings.maxSearchHistory || 50}
+                disabled={!settings.saveSearchHistory}
                 options={SEARCH_LIMITS.map((limit) => ({
                   value: limit,
                   label: `${limit} searches`
                 }))}
                 onSelect={(maxSearchHistory) => update({ maxSearchHistory })}
               />
-            </Row>
-            {settings.saveSearchHistory && searchHistory.length > 0 && (
-              <Row
+            </SettingRow>
+            <Collapsible open={settings.saveSearchHistory && searchHistory.length > 0} durationMs={220}>
+              <SettingRow
                 label="Search history storage"
                 hint={`${formatExact(searchHistory.length)} saved ${searchHistory.length === 1 ? 'search' : 'searches'}.`}
               >
@@ -860,24 +530,18 @@ export function SettingsPage(): React.JSX.Element {
                   <Icon name="delete" size={16} />
                   Clear searches
                 </button>
-              </Row>
-            )}
-          </section>
+              </SettingRow>
+            </Collapsible>
+          </SettingsCard>
         )}
 
-        {/* ---- Backup & Restore Card ---- */}
         {matchesCategory('backup') && (
-          <section className="settings-card">
-            <div className="settings-card__header">
-              <div className="settings-card__icon-badge">
-                <Icon name="folder" size={20} />
-              </div>
-              <div className="settings-card__titles">
-                <div className="settings-card__title">Backup & Restore</div>
-                <div className="settings-card__subtitle">Export your entire library or restore it on another device.</div>
-              </div>
-            </div>
-            <Row
+          <SettingsCard
+            icon="folder"
+            title="Backup & Restore"
+            subtitle="Export your entire library or restore it on another device."
+          >
+            <SettingRow
               label="Export library data"
               hint="Export all your playlists, saved channels, watch history and settings to a JSON file."
             >
@@ -889,41 +553,44 @@ export function SettingsPage(): React.JSX.Element {
                 <Icon name="download" size={16} />
                 Export backup
               </button>
-            </Row>
-            <Row
+            </SettingRow>
+            <SettingRow
               label="Import library data"
               hint="Restore your playlists, bookmarks and history from a previously exported ViewFlux backup."
             >
-              <label className="btn btn--tonal btn--sm" style={{ cursor: 'pointer' }}>
+              <button
+                type="button"
+                className="btn btn--tonal btn--sm"
+                onClick={() => fileInputRef.current?.click()}
+              >
                 <Icon name="copy" size={16} />
                 Import backup
-                <input
-                  type="file"
-                  accept=".json"
-                  style={{ display: 'none' }}
-                  onChange={(e) => void handleImport(e)}
-                />
-              </label>
-            </Row>
-          </section>
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json"
+                tabIndex={-1}
+                style={{ display: 'none' }}
+                onChange={(e) => void handleImport(e)}
+              />
+            </SettingRow>
+          </SettingsCard>
         )}
 
-        {/* ---- About & Updates Card ---- */}
         {matchesCategory('about') && (
-          <section className="settings-card">
-            <div className="settings-card__header">
-              <div className="settings-card__icon-badge">
-                <Icon name="info" size={20} />
-              </div>
-              <div className="settings-card__titles">
-                <div className="settings-card__title">About & Updates</div>
-                <div className="settings-card__subtitle">Application version details and GitHub release updater.</div>
-              </div>
-            </div>
-            <Row label="ViewFlux Desktop" hint="A high-performance desktop client focused on privacy, searching, and watching videos.">
+          <SettingsCard
+            icon="info"
+            title="About & Updates"
+            subtitle="Application version details and GitHub release updater."
+          >
+            <SettingRow
+              label="ViewFlux Desktop"
+              hint="A high-performance desktop client focused on privacy, searching, and watching videos."
+            >
               <span className="about-version">{APP_VERSION_LABEL}</span>
-            </Row>
-            <Row
+            </SettingRow>
+            <SettingRow
               label="Software updates"
               hint={
                 updaterStatus.state === 'downloading'
@@ -995,8 +662,8 @@ export function SettingsPage(): React.JSX.Element {
                   Check for updates
                 </button>
               )}
-            </Row>
-            <Row
+            </SettingRow>
+            <SettingRow
               label="Local library footprint"
               hint="Playlists, bookmarks, history and preferences, completely private to your computer."
             >
@@ -1004,8 +671,8 @@ export function SettingsPage(): React.JSX.Element {
                 {formatExact(history.length)} watched · {formatExact(playlists.length)} playlists
                 {searchHistory.length > 0 ? ` · ${formatExact(searchHistory.length)} searches` : ''}
               </span>
-            </Row>
-          </section>
+            </SettingRow>
+          </SettingsCard>
         )}
       </div>
     </div>

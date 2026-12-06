@@ -395,6 +395,7 @@ export interface AppData {
   settings: Settings
   savedChannels: SavedChannel[]
   channelFolders: ChannelFolder[]
+  windowMaximized?: boolean
 }
 
 export const ACCENTS: { id: string; label: string; color: string }[] = [
@@ -568,6 +569,7 @@ export interface AppApi {
 
   getPlaylists(): Promise<Playlist[]>
   createPlaylist(name: string, source?: PlaylistSource): Promise<Playlist>
+  createPlaylistWithVideos(name: string, videos: PlaylistVideo[]): Promise<Playlist>
   renamePlaylist(id: string, name: string): Promise<void>
   deletePlaylist(id: string): Promise<void>
   addToPlaylist(id: string, video: PlaylistVideo): Promise<Playlist>

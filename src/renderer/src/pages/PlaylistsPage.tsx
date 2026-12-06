@@ -9,18 +9,21 @@ import { useViewMode } from '../lib/useViewMode'
 import { navigate } from '../lib/router'
 import { useCopyLink, playlistUrl } from '../lib/copyLink'
 import { activationProps } from '../lib/keyboard'
-import { useApp } from '../state/AppContext'
+import { usePresenceValue } from '../lib/usePresence'
+import { useFeedback, usePlaylists } from '../state/AppContext'
 import type { Playlist } from '../../../shared/types'
 
 const isYouTube = (playlist: Playlist): boolean => playlist.kind === 'youtube'
 
 export function PlaylistsPage(): React.JSX.Element {
-  const { playlists, refreshPlaylists, confirm, toast } = useApp()
+  const { playlists, refreshPlaylists } = usePlaylists()
+  const { confirm, toast } = useFeedback()
   const [viewMode, setViewMode] = useViewMode('playlists')
   const copyLink = useCopyLink()
   const [dialog, setDialog] = useState<{ mode: 'create' } | { mode: 'rename'; playlist: Playlist } | null>(
     null
   )
+  const dialogPresence = usePresenceValue(dialog, 200)
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
   const [menu, setMenu] = useState<{ playlist: Playlist; anchor: HTMLElement } | null>(null)
@@ -212,9 +215,10 @@ export function PlaylistsPage(): React.JSX.Element {
         </div>
       )}
 
-      {dialog && (
+      {dialogPresence.mounted && dialogPresence.value && (
         <Dialog
-          title={dialog.mode === 'create' ? 'New playlist' : 'Rename playlist'}
+          title={dialogPresence.value.mode === 'create' ? 'New playlist' : 'Rename playlist'}
+          open={dialog != null}
           onClose={() => setDialog(null)}
           initialFocus="auto"
         >
@@ -241,7 +245,7 @@ export function PlaylistsPage(): React.JSX.Element {
               disabled={!name.trim() || busy}
               onClick={() => void submit()}
             >
-              {dialog.mode === 'create' ? 'Create' : 'Save'}
+              {dialogPresence.value.mode === 'create' ? 'Create' : 'Save'}
             </button>
           </div>
         </Dialog>

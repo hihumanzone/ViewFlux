@@ -15,7 +15,8 @@ import { useRemotePlaylist } from '../lib/useRemotePlaylist'
 import { useCopyLink, playlistUrl } from '../lib/copyLink'
 import { toPlaylistVideo } from '../lib/map'
 import { enrichVideoWithHistory } from '../lib/enrich'
-import { useApp } from '../state/AppContext'
+import { setPlaylistShuffledIds, shuffleIds } from '../lib/playlistSession'
+import { useFeedback, useHistory, usePlaylists } from '../state/AppContext'
 
 /** A public YouTube playlist opened straight from search, without saving it. */
 export function RemotePlaylistPage({ playlistId }: { playlistId: string }): React.JSX.Element {
@@ -24,10 +25,10 @@ export function RemotePlaylistPage({ playlistId }: { playlistId: string }): Reac
     saveYoutubePlaylist,
     isYoutubePlaylistSaved,
     removeYoutubePlaylist,
-    refreshPlaylists,
-    toast,
-    historyMap
-  } = useApp()
+    refreshPlaylists
+  } = usePlaylists()
+  const { historyMap } = useHistory()
+  const { toast } = useFeedback()
   const copyLink = useCopyLink()
   const [viewMode, setViewMode] = useViewMode('remote-playlist')
   const [saving, setSaving] = useState(false)
@@ -96,12 +97,14 @@ export function RemotePlaylistPage({ playlistId }: { playlistId: string }): Reac
     if (!playlist || copying || items.length === 0) return
     setCopying(true)
     try {
-      const local = await window.api.createPlaylist(`${playlist.title} (copy)`)
-      for (const video of items) {
-        await window.api.addToPlaylist(local.id, toPlaylistVideo(enrichVideoWithHistory(video, historyMap)))
-      }
+      await window.api.createPlaylistWithVideos(
+        `${playlist.title} (copy)`,
+        items.map((video) => toPlaylistVideo(enrichVideoWithHistory(video, historyMap)))
+      )
       await refreshPlaylists()
       toast(`Saved “${playlist.title}” as a local copy`)
+    } catch {
+      toast('Could not save local copy')
     } finally {
       setCopying(false)
     }
@@ -125,7 +128,19 @@ export function RemotePlaylistPage({ playlistId }: { playlistId: string }): Reac
 
   const playAll = (): void => {
     const first = filteredItems[0]
-    if (first) navigate(`#/watch/${first.videoId}?list=yt:${playlist.id}`)
+    const listId = `yt:${playlist.id}`
+    if (first) {
+      setPlaylistShuffledIds(listId, null)
+      navigate(`#/watch/${first.videoId}?list=${listId}`)
+    }
+  }
+
+  const shufflePlay = (): void => {
+    if (filteredItems.length === 0) return
+    const listId = `yt:${playlist.id}`
+    const order = shuffleIds(filteredItems.map((v) => v.videoId))
+    setPlaylistShuffledIds(listId, order)
+    if (order[0]) navigate(`#/watch/${order[0]}?list=${listId}`)
   }
 
   const metaParts = [
@@ -161,6 +176,15 @@ export function RemotePlaylistPage({ playlistId }: { playlistId: string }): Reac
             <button className="btn btn--filled" disabled={items.length === 0} onClick={playAll}>
               <Icon name="play_arrow" size={18} />
               Play all
+            </button>
+            <button
+              className="btn btn--tonal"
+              disabled={filteredItems.length === 0}
+              onClick={shufflePlay}
+              title="Shuffle playlist"
+            >
+              <Icon name="shuffle" size={18} />
+              Shuffle
             </button>
             {isYoutubePlaylistSaved(playlist.id) ? (
               <button

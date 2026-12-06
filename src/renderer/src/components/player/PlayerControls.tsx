@@ -208,16 +208,21 @@ export const PlayerControls = memo(function PlayerControls({
         </span>
       )}
 
-      {/* Current chapter pill */}
+      {/* Current chapter pill — clickable to open interactive chapter menu */}
       {hasChapters && currentChapter && (
-        <div
-          className="player__chapter-indicator"
-          title={`Chapter: ${currentChapter.title}`}
-          aria-label={`Current chapter: ${currentChapter.title}`}
+        <button
+          type="button"
+          className={`player__chapter-indicator${activeMenu === 'chapters' ? ' player__chapter-indicator--active' : ''}`}
+          aria-haspopup="menu"
+          aria-expanded={activeMenu === 'chapters'}
+          title={`Chapters — ${currentChapter.title}`}
+          aria-label={`Current chapter: ${currentChapter.title}. Open chapters`}
+          onClick={(event) => onToggleMenu('chapters', event.currentTarget)}
         >
           <span className="player__chapter-sep">•</span>
           <span className="player__chapter-title">{currentChapter.title}</span>
-        </div>
+          <Icon name="up" size={14} className="player__chapter-chevron" />
+        </button>
       )}
 
       <div className="player__spacer" />

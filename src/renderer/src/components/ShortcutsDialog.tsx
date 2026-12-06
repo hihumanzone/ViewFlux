@@ -48,12 +48,14 @@ const CATEGORIES: ShortcutCategory[] = [
 ]
 
 export const ShortcutsDialog = memo(function ShortcutsDialog({
+  open = true,
   onClose
 }: {
+  open?: boolean
   onClose: () => void
 }): React.JSX.Element {
   return (
-    <Dialog title="Keyboard Shortcuts" onClose={onClose} className="shortcuts-dialog">
+    <Dialog title="Keyboard Shortcuts" open={open} onClose={onClose} className="shortcuts-dialog">
       <div className="shortcuts-dialog__content">
         {CATEGORIES.map((cat) => (
           <div key={cat.title} className="shortcuts-dialog__category">

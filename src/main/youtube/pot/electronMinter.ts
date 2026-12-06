@@ -56,6 +56,13 @@ export class ElectronPoMinter implements PoMinter {
       // Aborts/redirects on robots.txt still establish the youtube.com origin
     }
 
+    win.once('closed', () => {
+      if (this.window === win) {
+        this.window = null
+        this._isHealthy = false
+      }
+    })
+
     this.window = win
     return win
   }
@@ -68,7 +75,10 @@ export class ElectronPoMinter implements PoMinter {
     force = false
   ): Promise<boolean> {
     if (!force && this.isHealthy) return true
-    if (this.initPromise) return this.initPromise
+    if (this.initPromise) {
+      if (!force) return this.initPromise
+      await this.initPromise.catch(() => false)
+    }
 
     this.initPromise = (async () => {
       this._lastError = null

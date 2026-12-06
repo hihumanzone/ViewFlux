@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from '../components/Icons'
 import { InlineSearch } from '../components/InlineSearch'
 import { SelectField, type SelectOption } from '../components/SelectField'
@@ -12,11 +12,13 @@ import { ChannelLine } from '../components/ChannelLine'
 import { VideoOptions } from '../components/VideoOptions'
 import { ViewModeToggle } from '../components/ViewModeToggle'
 import { useViewMode } from '../lib/useViewMode'
-import { formatCount, formatVideoPublished } from '../lib/format'
+import { useBrokenImage } from '../lib/useBrokenImage'
+import { formatCount, formatVideoPublished, parseAgoDays } from '../lib/format'
 import { enrichVideoWithHistory } from '../lib/enrich'
 import { navigate } from '../lib/router'
-import { useApp } from '../state/AppContext'
+import { useFeedback, useHistory, useSavedChannels } from '../state/AppContext'
 import { activationProps } from '../lib/keyboard'
+import { usePresence, usePresenceValue } from '../lib/usePresence'
 import type { VideoSummary, SavedChannel } from '../../../shared/types'
 
 const RECENCY_OPTIONS: { id: number; label: string }[] = [
@@ -33,6 +35,25 @@ type SavedTab = 'feed' | 'channels'
 
 const TABS: SavedTab[] = ['feed', 'channels']
 
+function SavedChannelAvatar({
+  title,
+  avatar
+}: {
+  title: string
+  avatar?: string | null
+}): React.JSX.Element {
+  const { broken, onError } = useBrokenImage(avatar)
+  return (
+    <div className="saved-channel__avatar" aria-hidden="true">
+      {avatar && !broken ? (
+        <img src={avatar} alt="" referrerPolicy="no-referrer" onError={onError} />
+      ) : (
+        <span className="saved-channel__initial">{title.slice(0, 1).toUpperCase()}</span>
+      )}
+    </div>
+  )
+}
+
 export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }): React.JSX.Element {
   const {
     savedChannels,
@@ -40,11 +61,10 @@ export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }
     toggleFavoriteChannel,
     createChannelFolder,
     renameChannelFolder,
-    deleteChannelFolder,
-    confirm,
-    toast,
-    historyMap
-  } = useApp()
+    deleteChannelFolder
+  } = useSavedChannels()
+  const { historyMap } = useHistory()
+  const { confirm, toast } = useFeedback()
 
   const [feedViewMode, setFeedViewMode] = useViewMode('channels-feed')
   const [channelsViewMode, setChannelsViewMode] = useViewMode('channels-list')
@@ -66,6 +86,7 @@ export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }
   const [selectedFolderId, setSelectedFolderId] = useState<string | 'all'>('all')
   const [selectedLabel, setSelectedLabel] = useState<string | 'all'>('all')
   const [recencyDays, setRecencyDays] = useState<number>(7)
+  const [feedSearchQuery, setFeedSearchQuery] = useState('')
   const [feedVideos, setFeedVideos] = useState<VideoSummary[]>([])
   const [feedLoading, setFeedLoading] = useState(false)
   /** Channels fetched so far / total, driven by the `channels:feed-progress` event. */
@@ -75,6 +96,8 @@ export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }
   } | null>(null)
   const [feedError, setFeedError] = useState<string | null>(null)
   const [lastFetchedAt, setLastFetchedAt] = useState<number | null>(null)
+  const feedReqRef = useRef(0)
+  const feedCacheRef = useRef<{ key: string; videos: VideoSummary[]; fetchedAt: number } | null>(null)
 
   // Channels management state
   const [channelSearchQuery, setChannelSearchQuery] = useState('')
@@ -85,6 +108,8 @@ export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }
   const [newFolderName, setNewFolderName] = useState('')
   const [creatingFolder, setCreatingFolder] = useState(false)
   const [randomizeOpen, setRandomizeOpen] = useState(false)
+  const editChannelPresence = usePresenceValue(editingChannel, 200)
+  const randomizePresence = usePresence(randomizeOpen, 200)
 
   // Collect all unique labels
   const allLabels = useMemo(() => {
@@ -151,43 +176,67 @@ export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }
     return list.map((c) => c.channelId)
   }, [savedChannels, selectedFolderId, selectedLabel])
 
-  // Fetch feed on demand
-  const loadFeed = useCallback(async () => {
-    if (feedChannelIds.length === 0) {
-      setFeedVideos([])
-      setFeedLoading(false)
-      setFeedProgress(null)
-      return
-    }
-    setFeedLoading(true)
-    setFeedError(null)
-    // Each fetch gets its own id. The main process tags every progress event
-    // with it, so a stale bar from an earlier request can never land on top of
-    // the current one (switching folders mid-fetch would otherwise do that).
-    const requestId = `feed-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-    const unsubscribe = window.api.onFeedProgress(requestId, (done, total) => {
-      setFeedProgress({ done, total })
-    })
-    try {
-      const videos = await window.api.getSavedChannelsFeed(
-        feedChannelIds,
-        recencyDays > 0 ? recencyDays : undefined,
-        requestId,
-      )
-      setFeedVideos(videos)
-      setLastFetchedAt(Date.now())
-    } catch (err: unknown) {
-      setFeedError(err instanceof Error ? err.message : String(err))
-    } finally {
-      unsubscribe()
-      setFeedProgress(null)
-      setFeedLoading(false)
-    }
-  }, [feedChannelIds, recencyDays])
+  // Keyed solely by sorted unique channel ids so toggling favorite or changing recency
+  // filters does NOT re-scrape YouTube!
+  const feedScopeKey = useMemo(
+    () => Array.from(new Set(feedChannelIds)).sort().join(','),
+    [feedChannelIds]
+  )
+
+  const feedChannelIdsRef = useRef(feedChannelIds)
+  feedChannelIdsRef.current = feedChannelIds
+
+  // Fetch feed on demand (only hits YouTube when channel scope changes or user clicks Refresh)
+  const loadFeed = useCallback(
+    async (force = false) => {
+      const ids = feedChannelIdsRef.current
+      if (ids.length === 0) {
+        feedReqRef.current += 1
+        setFeedVideos([])
+        setFeedLoading(false)
+        setFeedProgress(null)
+        return
+      }
+      if (!force && feedCacheRef.current?.key === feedScopeKey) {
+        setFeedVideos(feedCacheRef.current.videos)
+        setLastFetchedAt(feedCacheRef.current.fetchedAt)
+        setFeedLoading(false)
+        setFeedError(null)
+        return
+      }
+
+      const seq = ++feedReqRef.current
+      setFeedLoading(true)
+      setFeedError(null)
+      const requestId = `feed-${seq}-${Date.now()}`
+      const unsubscribe = window.api.onFeedProgress(requestId, (done, total) => {
+        if (feedReqRef.current === seq) setFeedProgress({ done, total })
+      })
+      try {
+        const videos = await window.api.getSavedChannelsFeed(ids, undefined, requestId)
+        if (feedReqRef.current !== seq) return
+        const fetchedAt = Date.now()
+        feedCacheRef.current = { key: feedScopeKey, videos, fetchedAt }
+        setFeedVideos(videos)
+        setLastFetchedAt(fetchedAt)
+      } catch (err: unknown) {
+        if (feedReqRef.current === seq) {
+          setFeedError(err instanceof Error ? err.message : String(err))
+        }
+      } finally {
+        unsubscribe()
+        if (feedReqRef.current === seq) {
+          setFeedProgress(null)
+          setFeedLoading(false)
+        }
+      }
+    },
+    [feedScopeKey]
+  )
 
   useEffect(() => {
     if (activeTab === 'feed') {
-      void loadFeed()
+      void loadFeed(false)
     }
   }, [activeTab, loadFeed])
 
@@ -196,7 +245,25 @@ export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }
   }, [savedChannels])
 
   const sortedFeedVideos = useMemo(() => {
-    return [...feedVideos].sort((a, b) => {
+    const now = Date.now()
+    const cutoffMs = recencyDays > 0 ? recencyDays * 86400000 : null
+    const q = feedSearchQuery.trim().toLowerCase()
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : []
+
+    const filtered = feedVideos.filter((v) => {
+      if (cutoffMs != null) {
+        const ts = v.publishTimestamp ?? (now - (parseAgoDays(v.published) ?? 99999) * 86400000)
+        if (now - ts > cutoffMs) return false
+      }
+      if (tokens.length > 0) {
+        const title = (v.title || '').toLowerCase()
+        const author = (v.author || '').toLowerCase()
+        if (!tokens.every((t) => title.includes(t) || author.includes(t))) return false
+      }
+      return true
+    })
+
+    return filtered.sort((a, b) => {
       const aFav = favoriteChannelIds.has(a.authorId ?? '')
       const bFav = favoriteChannelIds.has(b.authorId ?? '')
       if (aFav !== bFav) {
@@ -209,7 +276,7 @@ export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }
       }
       return a.videoId.localeCompare(b.videoId)
     })
-  }, [feedVideos, favoriteChannelIds])
+  }, [feedVideos, favoriteChannelIds, recencyDays, feedSearchQuery])
 
   // Channels tab filtering
   const filteredChannels = useMemo(() => {
@@ -375,7 +442,7 @@ export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }
                 type="button"
                 className="btn btn--tonal btn--sm"
                 disabled={feedLoading || feedChannelIds.length === 0}
-                onClick={() => void loadFeed()}
+                onClick={() => void loadFeed(true)}
                 title="Refresh recent videos feed"
               >
                 <Icon name="refresh" size={16} />
@@ -383,6 +450,17 @@ export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }
               </button>
             </div>
           </div>
+
+          {!feedLoading && !feedError && feedVideos.length > 0 && (
+            <div className="toolbar-row" style={{ marginBottom: '12px' }}>
+              <InlineSearch
+                value={feedSearchQuery}
+                onChange={setFeedSearchQuery}
+                placeholder="Filter feed by title or channel..."
+                ariaLabel="Filter recent videos feed"
+              />
+            </div>
+          )}
 
           {/* Feed Content */}
           {savedChannels.length === 0 ? (
@@ -441,16 +519,27 @@ export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }
             <div className="notice notice--error">
               <Icon name="close" size={18} />
               <span>Failed to fetch recent videos: {feedError}</span>
-              <button className="btn btn--sm btn--text" onClick={() => void loadFeed()}>
+              <button className="btn btn--sm btn--text" onClick={() => void loadFeed(true)}>
                 Retry
               </button>
             </div>
           ) : sortedFeedVideos.length === 0 ? (
             <EmptyState
               iconSize={32}
-              icon="history"
-              title="No videos found"
-              message='None of the selected channels published videos in the selected time range. Try choosing a longer time frame like "Past month" or "All recent".'
+              icon={feedSearchQuery ? 'search' : 'history'}
+              title={feedSearchQuery ? 'No matching videos' : 'No videos found'}
+              message={
+                feedSearchQuery
+                  ? `No recent uploads match “${feedSearchQuery}”.`
+                  : 'None of the selected channels published videos in the selected time range. Try choosing a longer time frame like "Past month" or "All recent".'
+              }
+              action={
+                feedSearchQuery ? (
+                  <button type="button" className="btn btn--tonal empty__action" onClick={() => setFeedSearchQuery('')}>
+                    Clear search
+                  </button>
+                ) : undefined
+              }
             />
           ) : (
             <div key={`feed-${lastFetchedAt ?? 'init'}-${selectedFolderId}-${selectedLabel}`} className="animate-fade-up">
@@ -693,15 +782,7 @@ export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }
                     onClick={() => navigate(`#/channel/${channel.channelId}`)}
                     {...activationProps(() => navigate(`#/channel/${channel.channelId}`))}
                   >
-                    <div className="saved-channel__avatar" aria-hidden="true">
-                      {channel.avatar ? (
-                        <img src={channel.avatar} alt="" />
-                      ) : (
-                        <span className="saved-channel__initial">
-                          {channel.title.slice(0, 1).toUpperCase()}
-                        </span>
-                      )}
-                    </div>
+                    <SavedChannelAvatar title={channel.title} avatar={channel.avatar} />
 
                     <div className="saved-channel__body">
                       <div className="saved-channel__name">
@@ -770,19 +851,20 @@ export function SavedChannelsPage({ initialTab }: { initialTab?: string | null }
       )}
 
       {/* Bookmark edit dialog */}
-      {editingChannel && (
+      {editChannelPresence.mounted && editChannelPresence.value && (
         <BookmarkChannelDialog
-          channelId={editingChannel.channelId}
-          title={editingChannel.title}
-          handle={editingChannel.handle}
-          avatar={editingChannel.avatar}
+          channelId={editChannelPresence.value.channelId}
+          title={editChannelPresence.value.title}
+          handle={editChannelPresence.value.handle}
+          avatar={editChannelPresence.value.avatar}
+          open={editingChannel != null}
           onClose={() => setEditingChannel(null)}
         />
       )}
 
       {/* Random channel dialog */}
-      {randomizeOpen && (
-        <RandomChannelDialog onClose={() => setRandomizeOpen(false)} />
+      {randomizePresence.mounted && (
+        <RandomChannelDialog open={randomizeOpen} onClose={() => setRandomizeOpen(false)} />
       )}
     </div>
   )

@@ -14,9 +14,10 @@ import { navigate } from '../lib/router'
 import { formatCount, formatVideoPublished } from '../lib/format'
 import { toPlaylistVideo } from '../lib/map'
 import { enrichVideoWithHistory } from '../lib/enrich'
+import { setPlaylistShuffledIds, shuffleIds } from '../lib/playlistSession'
 import { useCopyLink, playlistUrl } from '../lib/copyLink'
 import { useRemotePlaylist } from '../lib/useRemotePlaylist'
-import { useApp } from '../state/AppContext'
+import { useFeedback, useHistory, usePlaylists } from '../state/AppContext'
 import type { Playlist, VideoSummary } from '../../../shared/types'
 
 /** Views · age stats shown under the channel line of a playlist row. */
@@ -36,7 +37,7 @@ function RowStats({
 }
 
 export function PlaylistDetailPage({ id }: { id: string }): React.JSX.Element {
-  const { playlists } = useApp()
+  const { playlists } = usePlaylists()
   const [playlist, setPlaylist] = useState<Playlist | null | undefined>(undefined)
 
   useEffect(() => {
@@ -76,13 +77,19 @@ export function PlaylistDetailPage({ id }: { id: string }): React.JSX.Element {
 
 /** Bookmarks stored on this device: full reordering and removal. */
 function LocalPlaylist({ playlist }: { playlist: Playlist }): React.JSX.Element {
-  const { historyMap, refreshPlaylists, confirm, toast } = useApp()
+  const { refreshPlaylists } = usePlaylists()
+  const { historyMap } = useHistory()
+  const { confirm, toast } = useFeedback()
   const [current, setCurrent] = useState(playlist)
   const [viewMode, setViewMode] = useViewMode('playlist-detail')
   const [searchQuery, setSearchQuery] = useState('')
+  const [renaming, setRenaming] = useState(false)
+  const [draftName, setDraftName] = useState(playlist.name)
 
   useEffect(() => {
     setCurrent(playlist)
+    setDraftName(playlist.name)
+    setRenaming(false)
   }, [playlist])
 
   const filteredVideos = useMemo(() => {
@@ -98,14 +105,35 @@ function LocalPlaylist({ playlist }: { playlist: Playlist }): React.JSX.Element 
 
   const playAll = (): void => {
     const first = filteredVideos[0]
-    if (first) navigate(`#/watch/${first.videoId}?list=${current.id}`)
+    if (first) {
+      setPlaylistShuffledIds(current.id, null)
+      navigate(`#/watch/${first.videoId}?list=${current.id}`)
+    }
   }
 
   const shufflePlay = (): void => {
     if (filteredVideos.length === 0) return
-    const randomIndex = Math.floor(Math.random() * filteredVideos.length)
-    const target = filteredVideos[randomIndex]
-    if (target) navigate(`#/watch/${target.videoId}?list=${current.id}`)
+    const order = shuffleIds(filteredVideos.map((v) => v.videoId))
+    setPlaylistShuffledIds(current.id, order)
+    if (order[0]) navigate(`#/watch/${order[0]}?list=${current.id}`)
+  }
+
+  const commitRename = async (): Promise<void> => {
+    const next = draftName.trim()
+    setRenaming(false)
+    if (!next || next === current.name) {
+      setDraftName(current.name)
+      return
+    }
+    try {
+      await window.api.renamePlaylist(current.id, next)
+      setCurrent((prev) => ({ ...prev, name: next }))
+      await refreshPlaylists()
+      toast(`Renamed playlist to “${next}”`)
+    } catch {
+      setDraftName(current.name)
+      toast('Could not rename playlist')
+    }
   }
 
   const exportPlaylist = (): void => {
@@ -153,7 +181,59 @@ function LocalPlaylist({ playlist }: { playlist: Playlist }): React.JSX.Element 
     <div className="page">
       <div className="page__header">
         <div>
-          <h1 className="page__title">{current.name}</h1>
+          {renaming ? (
+            <form
+              className="playlist-rename-form"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void commitRename()
+              }}
+            >
+              <input
+                className="input playlist-rename-form__input"
+                aria-label="Playlist name"
+                value={draftName}
+                autoFocus
+                onChange={(e) => setDraftName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.stopPropagation()
+                    setDraftName(current.name)
+                    setRenaming(false)
+                  }
+                }}
+              />
+              <button type="submit" className="btn btn--filled btn--sm" disabled={!draftName.trim()}>
+                Save
+              </button>
+              <button
+                type="button"
+                className="btn btn--text btn--sm"
+                onClick={() => {
+                  setDraftName(current.name)
+                  setRenaming(false)
+                }}
+              >
+                Cancel
+              </button>
+            </form>
+          ) : (
+            <div className="playlist-title-row">
+              <h1 className="page__title">{current.name}</h1>
+              <button
+                type="button"
+                className="icon-btn icon-btn--sm"
+                aria-label="Rename playlist"
+                title="Rename playlist"
+                onClick={() => {
+                  setDraftName(current.name)
+                  setRenaming(true)
+                }}
+              >
+                <Icon name="edit" size={16} />
+              </button>
+            </div>
+          )}
           <p className="page__subtitle">
             {current.videos.length} {current.videos.length === 1 ? 'video' : 'videos'} · local
             playlist
@@ -314,7 +394,9 @@ function LocalPlaylist({ playlist }: { playlist: Playlist }): React.JSX.Element 
  * is stored locally (YouTube itself cannot be edited without signing in).
  */
 function SavedYouTubePlaylist({ playlist }: { playlist: Playlist }): React.JSX.Element {
-  const { refreshPlaylists, confirm, toast, touchYoutubePlaylist, historyMap } = useApp()
+  const { refreshPlaylists, touchYoutubePlaylist } = usePlaylists()
+  const { historyMap } = useHistory()
+  const { confirm, toast } = useFeedback()
   const copyLink = useCopyLink()
   const [viewMode, setViewMode] = useViewMode('playlist-detail')
   const { playlist: remote, items, loading, loadingMore, error, loadMore, reload } =
@@ -323,6 +405,25 @@ function SavedYouTubePlaylist({ playlist }: { playlist: Playlist }): React.JSX.E
   const [busy, setBusy] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const sentinelRef = useRef<HTMLDivElement>(null)
+  const syncPendingRef = useRef(false)
+
+  useEffect(() => {
+    if (!syncPendingRef.current || loading) return
+    syncPendingRef.current = false
+    if (error) {
+      toast('Could not sync with YouTube')
+      return
+    }
+    if (remote) {
+      touchYoutubePlaylist({
+        ...playlist,
+        name: remote.title,
+        countText: remote.countText,
+        thumbnail: remote.thumbnail
+      })
+      toast('Synced with YouTube')
+    }
+  }, [loading, error, remote, playlist, touchYoutubePlaylist, toast])
 
   useEffect(() => {
     const el = sentinelRef.current
@@ -350,14 +451,19 @@ function SavedYouTubePlaylist({ playlist }: { playlist: Playlist }): React.JSX.E
 
   const playAll = (): void => {
     const first = filteredItems[0]
-    if (first) navigate(`#/watch/${first.videoId}?list=yt:${playlist.youtubeId}`)
+    const listId = `yt:${playlist.youtubeId}`
+    if (first) {
+      setPlaylistShuffledIds(listId, null)
+      navigate(`#/watch/${first.videoId}?list=${listId}`)
+    }
   }
 
   const shufflePlay = (): void => {
     if (filteredItems.length === 0) return
-    const randomIndex = Math.floor(Math.random() * filteredItems.length)
-    const target = filteredItems[randomIndex]
-    if (target) navigate(`#/watch/${target.videoId}?list=yt:${playlist.youtubeId}`)
+    const listId = `yt:${playlist.youtubeId}`
+    const order = shuffleIds(filteredItems.map((v) => v.videoId))
+    setPlaylistShuffledIds(listId, order)
+    if (order[0]) navigate(`#/watch/${order[0]}?list=${listId}`)
   }
 
   const exportPlaylist = (): void => {
@@ -387,16 +493,8 @@ function SavedYouTubePlaylist({ playlist }: { playlist: Playlist }): React.JSX.E
 
   const sync = (): void => {
     setMenuAnchor(null)
+    syncPendingRef.current = true
     reload()
-    if (remote) {
-      touchYoutubePlaylist({
-        ...playlist,
-        name: remote.title,
-        countText: remote.countText,
-        thumbnail: remote.thumbnail
-      })
-    }
-    toast('Synced with YouTube')
   }
 
   const saveCopy = async (): Promise<void> => {
@@ -404,12 +502,14 @@ function SavedYouTubePlaylist({ playlist }: { playlist: Playlist }): React.JSX.E
     if (items.length === 0 || busy) return
     setBusy(true)
     try {
-      const created = await window.api.createPlaylist(`${playlist.name} (copy)`)
-      for (const video of items) {
-        await window.api.addToPlaylist(created.id, toPlaylistVideo(enrichVideoWithHistory(video, historyMap)))
-      }
+      const created = await window.api.createPlaylistWithVideos(
+        `${remote?.title ?? playlist.name} (copy)`,
+        items.map((video) => toPlaylistVideo(enrichVideoWithHistory(video, historyMap)))
+      )
       await refreshPlaylists()
       toast(`Saved ${items.length} videos as “${created.name}”`)
+    } catch {
+      toast('Could not save local copy')
     } finally {
       setBusy(false)
     }

@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import { Icon, type IconName } from './Icons'
 import { useRoute, routeLinkProps, type Route } from '../lib/router'
 import { readStoredWithLegacy, writeStored } from '../lib/storage'
@@ -38,6 +38,7 @@ const LEGACY_STORE_KEY = 'libretube.sidebar'
 
 export function Sidebar(): React.JSX.Element {
   const route = useRoute()
+  const navRef = useRef<HTMLElement>(null)
   const [collapsed, setCollapsed] = useState(
     () => readStoredWithLegacy(STORE_KEY, LEGACY_STORE_KEY) === 'collapsed'
   )
@@ -66,10 +67,15 @@ export function Sidebar(): React.JSX.Element {
 
     document.documentElement.dataset.resizing = 'true'
     let rafId = 0
+    let didDrag = false
+    const startX = e.clientX
     let latestCollapsed = collapsed
-    let latestWidth = 240
+    const renderedWidth = navRef.current?.offsetWidth ?? 240
+    let latestWidth = Math.max(160, Math.min(380, renderedWidth))
 
     const handlePointerMove = (moveEv: PointerEvent): void => {
+      if (!didDrag && Math.abs(moveEv.clientX - startX) <= 2) return
+      didDrag = true
       const currentWidth = moveEv.clientX
       if (currentWidth < 140) {
         latestCollapsed = true
@@ -100,6 +106,7 @@ export function Sidebar(): React.JSX.Element {
       window.removeEventListener('pointerup', handlePointerUp)
       window.removeEventListener('pointercancel', handlePointerUp)
 
+      if (!didDrag) return
       setCollapsed(latestCollapsed)
       writeStored(STORE_KEY, latestCollapsed ? 'collapsed' : 'expanded')
       if (!latestCollapsed) {
@@ -113,7 +120,7 @@ export function Sidebar(): React.JSX.Element {
   }, [collapsed])
 
   return (
-    <nav className="sidebar" aria-label="Primary">
+    <nav ref={navRef} className="sidebar" aria-label="Primary">
       <div
         className="sidebar__resizer"
         onPointerDown={handleResizePointerDown}
