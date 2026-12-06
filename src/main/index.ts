@@ -193,6 +193,26 @@ function createWindow(): void {
     }
   })
 
+  mainWindow.webContents.on('context-menu', (_event, params) => {
+    const { isEditable, selectionText, editFlags } = params
+    const hasSelection = selectionText.trim().length > 0
+
+    if (!isEditable && !hasSelection) return
+
+    const template: Electron.MenuItemConstructorOptions[] = isEditable
+      ? [
+          { role: 'cut', enabled: editFlags.canCut },
+          { role: 'copy', enabled: editFlags.canCopy },
+          { role: 'paste', enabled: editFlags.canPaste },
+          { role: 'delete', enabled: editFlags.canDelete },
+          { type: 'separator' },
+          { role: 'selectAll', enabled: editFlags.canSelectAll }
+        ]
+      : [{ role: 'copy', enabled: editFlags.canCopy }]
+
+    Menu.buildFromTemplate(template).popup({ window: mainWindow ?? undefined })
+  })
+
   let lastConsoleMsg = ''
   let lastConsoleTime = 0
   let repeatCount = 0
