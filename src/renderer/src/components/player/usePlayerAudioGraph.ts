@@ -72,6 +72,8 @@ export function usePlayerAudioGraph({
 
   const boostTarget = (): number => {
     const baseRate = Number.isFinite(rateRef.current) && rateRef.current >= 0.25 ? rateRef.current : 1
+    // Never slow down high playback speeds (e.g. 4x or 5x) during silence.
+    if (baseRate >= 3.5) return baseRate
     return Math.min(3.5, Math.max(2.25, baseRate * SILENCE_SKIP_MULTIPLIER))
   }
 
@@ -131,6 +133,49 @@ export function usePlayerAudioGraph({
     }
   }, [videoRef, endBoost])
 
+  const ensureSkipper = useCallback(() => {
+    const ctx = audioCtxRef.current
+    const source = sourceNodeRef.current
+    const gain = gainNodeRef.current
+    if (!ctx || !source || !gain || skipperRef.current || skipperPendingRef.current) return
+    skipperPendingRef.current = true
+    void createSilenceSkipper(ctx, {
+      onBoostChange: setBoost
+    })
+      .then((skipper) => {
+        skipperPendingRef.current = false
+        if (audioCtxRef.current !== ctx || !sourceNodeRef.current || !gainNodeRef.current) {
+          skipper?.dispose()
+          return
+        }
+        if (!skipper) return
+        skipperRef.current = skipper
+        try {
+          source.disconnect()
+          source.connect(skipper.node)
+          skipper.node.connect(gain)
+        } catch {
+          try {
+            source.disconnect()
+          } catch {
+            /* ignore */
+          }
+          try {
+            source.connect(gain)
+          } catch {
+            /* ignore */
+          }
+          skipper.dispose()
+          skipperRef.current = null
+          return
+        }
+        skipper.setEnabled(skipperEnabledRef.current)
+      })
+      .catch(() => {
+        skipperPendingRef.current = false
+      })
+  }, [setBoost])
+
   // Initialize Web Audio graph
   const initAudioGraph = useCallback(() => {
     const video = videoRef.current
@@ -142,13 +187,14 @@ export function usePlayerAudioGraph({
       return audioCtxRef.current
     }
 
+    let ctx: AudioContext | null = null
     try {
       const AudioCtor =
         window.AudioContext ??
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
       if (!AudioCtor) return null
 
-      const ctx = new AudioCtor()
+      ctx = new AudioCtor()
       audioCtxRef.current = ctx
 
       const source = ctx.createMediaElementSource(video)
@@ -175,44 +221,45 @@ export function usePlayerAudioGraph({
       video.muted = false
       video.dataset.vfAudioGraph = '1'
 
+      const resumeIfSuspended = (): void => {
+        if (ctx && audioCtxRef.current === ctx && ctx.state === 'suspended' && !video.paused) {
+          void ctx.resume().catch(() => undefined)
+        }
+      }
+      ctx.onstatechange = resumeIfSuspended
       if (ctx.state === 'suspended') {
         void ctx.resume().catch(() => undefined)
       }
 
-      if (!skipperPendingRef.current) {
-        skipperPendingRef.current = true
-        void createSilenceSkipper(ctx, {
-          onBoostChange: setBoost
-        })
-          .then((skipper) => {
-            skipperPendingRef.current = false
-            if (audioCtxRef.current !== ctx || !sourceNodeRef.current) {
-              skipper?.dispose()
-              return
-            }
-            if (!skipper) return
-            skipperRef.current = skipper
-            try {
-              source.disconnect()
-              source.connect(skipper.node)
-              skipper.node.connect(gain)
-            } catch {
-              skipper.dispose()
-              skipperRef.current = null
-              return
-            }
-            skipper.setEnabled(skipperEnabledRef.current)
-          })
-          .catch(() => {
-            skipperPendingRef.current = false
-          })
+      if (skipperEnabledRef.current) {
+        ensureSkipper()
       }
 
       return ctx
     } catch {
+      if (ctx) {
+        void ctx.close().catch(() => undefined)
+        if (audioCtxRef.current === ctx) audioCtxRef.current = null
+      }
+      sourceNodeRef.current = null
+      gainNodeRef.current = null
+      limiterRef.current = null
       return null
     }
-  }, [setBoost, videoRef])
+  }, [ensureSkipper, videoRef])
+
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video) return
+    const onPlay = (): void => {
+      const ctx = audioCtxRef.current
+      if (ctx && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => undefined)
+      }
+    }
+    video.addEventListener('play', onPlay)
+    return () => video.removeEventListener('play', onPlay)
+  }, [videoRef])
 
   useEffect(() => {
     if (status === 'ready') {
@@ -220,12 +267,13 @@ export function usePlayerAudioGraph({
     }
   }, [status, initAudioGraph])
 
-  // Silence skipping worklet toggling
+  // Silence skipping worklet toggling (lazily loaded only when enabled)
   useEffect(() => {
     const wanted = !isLive && skipSilence && playing
     skipperEnabledRef.current = wanted
     if (wanted) {
       initAudioGraph()
+      ensureSkipper()
     } else {
       endBoost()
     }
@@ -233,7 +281,7 @@ export function usePlayerAudioGraph({
     if (!skipper) return
     skipper.setEnabled(wanted)
     skipper.flush()
-  }, [isLive, skipSilence, playing, initAudioGraph, endBoost])
+  }, [isLive, skipSilence, playing, initAudioGraph, ensureSkipper, endBoost])
 
   // Volume control
   const changeVolume = useCallback(
@@ -246,7 +294,7 @@ export function usePlayerAudioGraph({
       if (!video) return
       initAudioGraph()
       if (gainNodeRef.current && audioCtxRef.current) {
-        gainNodeRef.current.gain.setValueAtTime(isMuted ? 0 : v, audioCtxRef.current.currentTime)
+        gainNodeRef.current.gain.setTargetAtTime(isMuted ? 0 : v, audioCtxRef.current.currentTime, 0.015)
         video.volume = 1
         video.muted = false
       } else {
@@ -292,6 +340,7 @@ export function usePlayerAudioGraph({
         limiterRef.current = null
       }
       if (audioCtxRef.current) {
+        audioCtxRef.current.onstatechange = null
         void audioCtxRef.current.close().catch(() => undefined)
         audioCtxRef.current = null
       }
@@ -308,9 +357,10 @@ export function usePlayerAudioGraph({
     }
     initAudioGraph()
     if (gainNodeRef.current && audioCtxRef.current) {
-      gainNodeRef.current.gain.setValueAtTime(
+      gainNodeRef.current.gain.setTargetAtTime(
         nextMuted ? 0 : restoredVolume,
-        audioCtxRef.current.currentTime
+        audioCtxRef.current.currentTime,
+        0.015
       )
     } else if (videoRef.current) {
       videoRef.current.muted = nextMuted

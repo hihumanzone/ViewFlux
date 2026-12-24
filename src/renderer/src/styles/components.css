@@ -1468,7 +1468,7 @@ div.loader__spinner {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 999;
+  z-index: var(--z-modal);
   display: grid;
   place-items: center;
   padding: 20px;
@@ -1979,11 +1979,11 @@ div.loader__spinner {
 /* ---- Menus & Popovers ---- */
 .popover {
   position: fixed;
-  z-index: 1000;
+  z-index: var(--z-popover);
 }
 
 .menu {
-  z-index: 1000;
+  z-index: var(--z-popover);
   min-width: 210px;
   max-width: 340px;
   max-height: 420px;
@@ -2176,7 +2176,7 @@ div.loader__spinner {
   position: fixed;
   bottom: 24px;
   right: 24px;
-  z-index: 9999;
+  z-index: var(--z-toast);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -2767,7 +2767,7 @@ div.loader__spinner {
   position: fixed;
   bottom: 28px;
   right: 28px;
-  z-index: 90;
+  z-index: var(--z-floating);
   display: inline-flex;
   align-items: center;
   justify-content: center;

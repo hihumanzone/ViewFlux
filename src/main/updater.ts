@@ -2,6 +2,10 @@ import { app, BrowserWindow, ipcMain } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import type { UpdaterStatus } from '../shared/types'
 
+export interface AutoUpdaterOptions {
+  onBeforeInstall?: () => Promise<void>
+}
+
 let status: UpdaterStatus = {
   state: 'idle',
   currentVersion: app.getVersion()
@@ -9,7 +13,7 @@ let status: UpdaterStatus = {
 
 function broadcastStatus(): void {
   for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed() && win.isVisible()) {
+    if (!win.isDestroyed()) {
       win.webContents.send('updater:status', status)
     }
   }
@@ -27,7 +31,7 @@ function setStatus(patch: Partial<UpdaterStatus>): UpdaterStatus {
 
 let inFlightGitHubCheck: Promise<UpdaterStatus> | null = null
 
-/** Check GitHub releases API as a fallback, with unthrottled web redirect fallback on 403 */
+/** Check GitHub releases API as a fallback, with unthrottled web redirect fallback on 403. */
 function checkGitHubApi(): Promise<UpdaterStatus> {
   if (inFlightGitHubCheck) return inFlightGitHubCheck
   inFlightGitHubCheck = runCheckGitHubApi().finally(() => {
@@ -37,131 +41,187 @@ function checkGitHubApi(): Promise<UpdaterStatus> {
 }
 
 async function runCheckGitHubApi(): Promise<UpdaterStatus> {
-  try {
-    let tag = ''
-    let releaseNotes: string | undefined
-    let releaseDate: string | undefined
+  let tag = ''
+  let releaseNotes: string | undefined
+  let releaseDate: string | undefined
+  let lastNetworkError: string | null = null
 
+  try {
+    const res = await fetch('https://api.github.com/repos/hihumanzone/ViewFlux/releases/latest', {
+      headers: {
+        'User-Agent': `ViewFlux/${app.getVersion()} (electron)`
+      },
+      signal: AbortSignal.timeout(8000)
+    })
+    if (res.ok) {
+      const data = (await res.json()) as { tag_name?: string; body?: string; published_at?: string }
+      tag = (data.tag_name ?? '').replace(/^v/, '')
+      releaseNotes = data.body
+      releaseDate = data.published_at
+    } else if (res.status === 404) {
+      return setStatus({ state: 'not-available', error: undefined })
+    } else {
+      lastNetworkError = `GitHub API returned HTTP ${res.status}`
+    }
+  } catch (err) {
+    lastNetworkError = err instanceof Error ? err.message : String(err)
+  }
+
+  // If GitHub API rate-limited (status 403) or failed, query the public web redirect.
+  if (!tag) {
     try {
-      const res = await fetch('https://api.github.com/repos/hihumanzone/ViewFlux/releases/latest', {
-        headers: {
-          'User-Agent': `ViewFlux/${app.getVersion()} (electron)`
-        },
+      const redirectRes = await fetch('https://github.com/hihumanzone/ViewFlux/releases/latest', {
+        method: 'HEAD',
+        redirect: 'manual',
         signal: AbortSignal.timeout(8000)
       })
-      if (res.ok) {
-        const data = (await res.json()) as { tag_name?: string; body?: string; published_at?: string }
-        tag = (data.tag_name ?? '').replace(/^v/, '')
-        releaseNotes = data.body
-        releaseDate = data.published_at
-      } else if (res.status === 404) {
-        return setStatus({ state: 'not-available' })
+      const location = redirectRes.headers.get('location') || ''
+      const match = location.match(/releases\/tag\/v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)/)
+      if (match) {
+        tag = match[1]
+        lastNetworkError = null
       }
-    } catch {
-      // API call failed, proceed to unthrottled redirect fallback
-    }
-
-    // If GitHub API rate-limited (status 403) or failed, query the public web redirect which has no rate limits
-    if (!tag) {
-      try {
-        const redirectRes = await fetch('https://github.com/hihumanzone/ViewFlux/releases/latest', {
-          method: 'HEAD',
-          redirect: 'manual',
-          signal: AbortSignal.timeout(8000)
-        })
-        const location = redirectRes.headers.get('location') || ''
-        const match = location.match(/releases\/tag\/v?([0-9.]+)/)
-        if (match) {
-          tag = match[1]
-        }
-      } catch {
-        // Both API and web redirect failed
+    } catch (err) {
+      if (!lastNetworkError) {
+        lastNetworkError = err instanceof Error ? err.message : String(err)
       }
     }
+  }
 
-    if (tag) {
-      const current = app.getVersion()
-      if (isNewerVersion(tag, current)) {
-        return setStatus({
-          state: 'available',
-          availableVersion: tag,
-          releaseNotes,
-          releaseDate
-        })
-      }
-      return setStatus({ state: 'not-available' })
+  if (tag) {
+    const current = app.getVersion()
+    if (isNewerVersion(tag, current)) {
+      return setStatus({
+        state: 'available',
+        availableVersion: tag,
+        releaseNotes,
+        releaseDate,
+        error: undefined
+      })
     }
+    return setStatus({ state: 'not-available', error: undefined })
+  }
 
-    return setStatus({ state: 'not-available' })
-  } catch (err) {
-    return setStatus({
-      state: 'error',
-      error: err instanceof Error ? err.message : String(err)
-    })
+  return setStatus({
+    state: 'error',
+    error: lastNetworkError ?? 'Could not reach release server'
+  })
+}
+
+interface ParsedSemver {
+  core: [number, number, number]
+  prerelease: string[]
+}
+
+function parseSemver(raw: string): ParsedSemver {
+  const cleaned = raw.trim().replace(/^v/i, '').split('+')[0] ?? ''
+  const dashIdx = cleaned.indexOf('-')
+  const coreStr = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned
+  const preStr = dashIdx >= 0 ? cleaned.slice(dashIdx + 1) : ''
+  const coreParts = coreStr.split('.').map((p) => Number.parseInt(p, 10) || 0)
+  return {
+    core: [coreParts[0] ?? 0, coreParts[1] ?? 0, coreParts[2] ?? 0],
+    prerelease: preStr ? preStr.split('.').filter(Boolean) : []
   }
 }
 
-function isNewerVersion(latest: string, current: string): boolean {
-  const l = latest.split('.').map((p) => parseInt(p, 10) || 0)
-  const c = current.split('.').map((p) => parseInt(p, 10) || 0)
-  for (let i = 0; i < Math.max(l.length, c.length); i++) {
-    const lPart = l[i] ?? 0
-    const cPart = c[i] ?? 0
-    if (lPart > cPart) return true
-    if (lPart < cPart) return false
+export function isNewerVersion(latest: string, current: string): boolean {
+  const l = parseSemver(latest)
+  const c = parseSemver(current)
+  for (let i = 0; i < 3; i++) {
+    if (l.core[i] > c.core[i]) return true
+    if (l.core[i] < c.core[i]) return false
+  }
+  // Same core version: stable > prerelease
+  if (l.prerelease.length === 0 && c.prerelease.length > 0) return true
+  if (l.prerelease.length > 0 && c.prerelease.length === 0) return false
+  const len = Math.max(l.prerelease.length, c.prerelease.length)
+  for (let i = 0; i < len; i++) {
+    const lp = l.prerelease[i]
+    const cp = c.prerelease[i]
+    if (lp === undefined) return false
+    if (cp === undefined) return true
+    const lNum = /^\d+$/.test(lp)
+    const cNum = /^\d+$/.test(cp)
+    if (lNum && cNum) {
+      const diff = Number(lp) - Number(cp)
+      if (diff !== 0) return diff > 0
+    } else if (lNum !== cNum) {
+      // Numeric identifiers have lower precedence than non-numeric identifiers
+      return !lNum
+    } else if (lp !== cp) {
+      return lp > cp
+    }
   }
   return false
 }
 
-export function initAutoUpdater(): () => void {
-  // Configure electron-updater
+export function initAutoUpdater(options: AutoUpdaterOptions = {}): () => void {
   autoUpdater.autoDownload = true
   autoUpdater.autoInstallOnAppQuit = true
-  autoUpdater.logger = console
+  autoUpdater.logger = app.isPackaged ? null : console
 
-  autoUpdater.on('checking-for-update', () => {
+  const onChecking = (): void => {
     setStatus({ state: 'checking', error: undefined })
-  })
-
-  autoUpdater.on('update-available', (info) => {
+  }
+  const onAvailable = (info: { version: string; releaseDate?: string; releaseNotes?: unknown }): void => {
     setStatus({
       state: 'available',
       availableVersion: info.version,
       releaseDate: info.releaseDate,
-      releaseNotes: typeof info.releaseNotes === 'string' ? info.releaseNotes : undefined
+      releaseNotes: typeof info.releaseNotes === 'string' ? info.releaseNotes : undefined,
+      error: undefined
     })
-  })
-
-  autoUpdater.on('update-not-available', () => {
+  }
+  const onNotAvailable = (): void => {
     setStatus({ state: 'not-available', error: undefined })
-  })
-
-  autoUpdater.on('download-progress', (progressObj) => {
+  }
+  const onProgress = (progressObj: {
+    percent: number
+    bytesPerSecond: number
+    transferred: number
+    total: number
+  }): void => {
+    const clampedPercent = Math.min(100, Math.max(0, Math.round(progressObj.percent || 0)))
     setStatus({
       state: 'downloading',
       progress: {
-        percent: Math.round(progressObj.percent),
-        bytesPerSecond: Math.round(progressObj.bytesPerSecond),
-        transferred: progressObj.transferred,
-        total: progressObj.total
+        percent: clampedPercent,
+        bytesPerSecond: Math.max(0, Math.round(progressObj.bytesPerSecond || 0)),
+        transferred: Math.max(0, progressObj.transferred || 0),
+        total: Math.max(0, progressObj.total || 0)
       }
     })
-  })
-
-  autoUpdater.on('update-downloaded', (info) => {
+  }
+  const onDownloaded = (info: { version: string }): void => {
     setStatus({
       state: 'downloaded',
       availableVersion: info.version,
       error: undefined
     })
-  })
+  }
+  const onError = (err: Error | undefined): void => {
+    const message = err?.message || 'Update failed'
+    // Preserve download / install errors instead of overwriting them with a GitHub check.
+    if (status.state === 'downloading' || status.state === 'available') {
+      setStatus({ state: 'error', error: message })
+      return
+    }
+    if (!app.isPackaged) {
+      void checkGitHubApi()
+      return
+    }
+    setStatus({ state: 'error', error: message })
+  }
 
-  autoUpdater.on('error', (err) => {
-    console.log('[updater] autoUpdater error, falling back to unthrottled release check:', err?.message)
-    void checkGitHubApi()
-  })
+  autoUpdater.on('checking-for-update', onChecking)
+  autoUpdater.on('update-available', onAvailable)
+  autoUpdater.on('update-not-available', onNotAvailable)
+  autoUpdater.on('download-progress', onProgress)
+  autoUpdater.on('update-downloaded', onDownloaded)
+  autoUpdater.on('error', onError)
 
-  // IPC handlers
+  ipcMain.removeHandler('updater:check')
   ipcMain.handle('updater:check', async () => {
     if (!app.isPackaged) {
       return checkGitHubApi()
@@ -170,42 +230,53 @@ export function initAutoUpdater(): () => void {
       setStatus({ state: 'checking', error: undefined })
       await autoUpdater.checkForUpdates()
       return status
+    } catch (err) {
+      return setStatus({
+        state: 'error',
+        error: err instanceof Error ? err.message : String(err)
+      })
+    }
+  })
+
+  ipcMain.removeHandler('updater:install')
+  ipcMain.handle('updater:install', async () => {
+    if (status.state !== 'downloaded') return
+    try {
+      await options.onBeforeInstall?.()
     } catch {
-      return checkGitHubApi()
+      /* proceed with install even if cleanup warned */
     }
+    autoUpdater.quitAndInstall()
   })
 
-  ipcMain.handle('updater:install', () => {
-    if (status.state === 'downloaded') {
-      autoUpdater.quitAndInstall()
-    }
-  })
-
+  ipcMain.removeHandler('updater:get-status')
   ipcMain.handle('updater:get-status', () => status)
 
-  // Initial check after app starts
   const initialTimer = setTimeout(() => {
     if (app.isPackaged) {
-      void autoUpdater.checkForUpdates().catch(() => {
-        void checkGitHubApi()
-      })
+      void autoUpdater.checkForUpdates().catch(() => undefined)
     } else {
       void checkGitHubApi()
     }
   }, 6000)
 
-  // Check periodically every 4 hours. The timer is returned so graceful
-  // shutdown can clear it — otherwise the dangling interval keeps the main
-  // event loop alive after the window closes and the next launch finds a
-  // stale Singleton lock with no window to focus.
   const timer = setInterval(() => {
     if (app.isPackaged) {
-      void autoUpdater.checkForUpdates().catch(() => {})
+      void autoUpdater.checkForUpdates().catch(() => undefined)
     }
   }, 4 * 60 * 60 * 1000)
 
   return () => {
     clearTimeout(initialTimer)
     clearInterval(timer)
+    autoUpdater.off('checking-for-update', onChecking)
+    autoUpdater.off('update-available', onAvailable)
+    autoUpdater.off('update-not-available', onNotAvailable)
+    autoUpdater.off('download-progress', onProgress)
+    autoUpdater.off('update-downloaded', onDownloaded)
+    autoUpdater.off('error', onError)
+    ipcMain.removeHandler('updater:check')
+    ipcMain.removeHandler('updater:install')
+    ipcMain.removeHandler('updater:get-status')
   }
 }

@@ -559,6 +559,7 @@ export const Player = forwardRef<PlayerHandle, PlayerProps>(function Player(
     duration: shaka.duration,
     volume: audioGraph.volume,
     chapters,
+    isLive: shaka.live,
     menuOpen: menu !== null,
     hasError: shaka.status === 'error',
     fullscreen,
@@ -568,6 +569,12 @@ export const Player = forwardRef<PlayerHandle, PlayerProps>(function Player(
     onExpand,
     onClose,
     onDismissError: shaka.dismissError,
+    onExitFullscreen: () => {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => undefined)
+      }
+    },
+    onGoToLive: shaka.goToLive,
     onTogglePlay: shaka.togglePlay,
     onSeekBy: shaka.seekBy,
     onSeekTo: shaka.seekTo,

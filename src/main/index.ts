@@ -29,7 +29,7 @@ import type {
   Settings
 } from '../shared/types'
 
-// Configure application identity and isolate dev profile before Store & lock initialization
+// Configure application identity and isolate dev profile before lock & Store initialization
 if (!app.isPackaged) {
   app.setName('ViewFlux Dev')
   app.setPath('userData', join(app.getPath('appData'), 'viewflux-dev'))
@@ -37,10 +37,19 @@ if (!app.isPackaged) {
   app.setName('ViewFlux')
 }
 
-const store = new Store({
-  userDataDir: app.getPath('userData'),
-  appDataDir: app.getPath('appData')
-})
+// Single-instance lock MUST be acquired before `ready` and before creating Store /
+// MediaProxy so a losing process never touches userData or binds a port.
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) {
+  app.quit()
+}
+
+const store = gotSingleInstanceLock
+  ? new Store({
+      userDataDir: app.getPath('userData'),
+      appDataDir: app.getPath('appData')
+    })
+  : (null as unknown as Store)
 const streamRegistry = new StreamRegistry()
 const youtube = new YoutubeService(streamRegistry)
 const proxy = new MediaProxy({
@@ -61,6 +70,44 @@ const proxy = new MediaProxy({
 let mainWindow: BrowserWindow | null = null
 let cleanupUpdater: (() => void) | null = null
 let isQuitting = false
+let isInstallingUpdate = false
+
+function isHttpUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string' || !raw) return false
+  try {
+    const parsed = new URL(raw)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+function isAllowedAppNavigation(targetUrl: string, devServerUrl: string | undefined, rendererRootDir: string): boolean {
+  let target: URL
+  try {
+    target = new URL(targetUrl)
+  } catch {
+    return false
+  }
+  if (devServerUrl) {
+    try {
+      const dev = new URL(devServerUrl)
+      if (target.origin === dev.origin && target.protocol === dev.protocol) {
+        return true
+      }
+    } catch {
+      /* ignore invalid dev URL */
+    }
+  }
+  if (target.protocol === 'file:') {
+    const rootUrl = pathToFileURL(rendererRootDir)
+    const rootPrefix = rootUrl.href.endsWith('/') ? rootUrl.href : `${rootUrl.href}/`
+    return target.href === rootUrl.href || target.href.startsWith(rootPrefix)
+  }
+  return false
+}
+
+const ALLOWED_PERMISSIONS = new Set(['fullscreen', 'clipboard-sanitized-write'])
 
 /**
  * Resolves the application icon across development and packaged builds.
@@ -181,12 +228,16 @@ function createWindow(): void {
 
   mainWindow.on('maximize', () => {
     store.setWindowMaximized(true)
-    mainWindow?.webContents.send('window:maximized-change', true)
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('window:maximized-change', true)
+    }
   })
 
   mainWindow.on('unmaximize', () => {
     store.setWindowMaximized(false)
-    mainWindow?.webContents.send('window:maximized-change', false)
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('window:maximized-change', false)
+    }
   })
 
   mainWindow.on('ready-to-show', () => {
@@ -218,19 +269,17 @@ function createWindow(): void {
   })
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http://') || url.startsWith('https://')) {
+    if (isHttpUrl(url)) {
       void shell.openExternal(url)
     }
     return { action: 'deny' }
   })
 
-  const rendererRootUrl = pathToFileURL(join(__dirname, '../renderer')).href
+  const rendererRootDir = join(__dirname, '../renderer')
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    const devServerUrl = process.env['ELECTRON_RENDERER_URL']
-    if (devServerUrl && url.startsWith(devServerUrl)) return
-    if (url.startsWith(rendererRootUrl)) return
+    if (isAllowedAppNavigation(url, process.env['ELECTRON_RENDERER_URL'], rendererRootDir)) return
     event.preventDefault()
-    if (url.startsWith('http://') || url.startsWith('https://')) {
+    if (isHttpUrl(url)) {
       void shell.openExternal(url)
     }
   })
@@ -289,10 +338,10 @@ function createWindow(): void {
 
 function registerIpc(): void {
   ipcMain.handle('window:minimize', () => {
-    mainWindow?.minimize()
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize()
   })
   ipcMain.handle('window:toggle-maximize', () => {
-    if (!mainWindow) return false
+    if (!mainWindow || mainWindow.isDestroyed()) return false
     if (mainWindow.isMaximized()) {
       mainWindow.unmaximize()
       return false
@@ -302,10 +351,10 @@ function registerIpc(): void {
     }
   })
   ipcMain.handle('window:close', () => {
-    mainWindow?.close()
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close()
   })
   ipcMain.handle('window:is-maximized', () => {
-    return mainWindow?.isMaximized() ?? false
+    return mainWindow && !mainWindow.isDestroyed() ? mainWindow.isMaximized() : false
   })
   ipcMain.handle('window:set-theme', (_e, theme: ThemeId, darkTint: DarkTintId) => {
     applyNativeWindowTheme(normalizeThemeId(theme), normalizeDarkTintId(darkTint))
@@ -453,7 +502,7 @@ function registerIpc(): void {
     'channels:feed',
     (e, channelIds: string[], maxAgeDays?: number, requestId?: string) => {
       const send = (done: number, total: number): void => {
-        if (!requestId) return
+        if (!requestId || e.sender.isDestroyed()) return
         e.sender.send('channels:feed-progress', { requestId, done, total })
       }
       return youtube.getSavedChannelsFeed(channelIds, maxAgeDays, send)
@@ -464,10 +513,7 @@ function registerIpc(): void {
   // their click did nothing. This is only reachable for links the user
   // explicitly activates, and a silent no-op there is the worst outcome.
   ipcMain.handle('app:open-external', async (_e, url: unknown): Promise<void> => {
-    // Renderers occasionally pass through uncoerced node data (objects), so
-    // validate before touching the string API — otherwise this throws and the
-    // click silently dies with an uncaught IPC rejection in the console.
-    if (typeof url !== 'string' || !(url.startsWith('http://') || url.startsWith('https://'))) {
+    if (!isHttpUrl(url)) {
       throw new Error('Only http(s) links can be opened externally')
     }
     try {
@@ -482,33 +528,56 @@ function registerIpc(): void {
   ipcMain.handle('data:import', (_e, json: string) => store.importData(json))
 }
 
+function setHeaderDeduped(
+  headers: Record<string, string | string[]>,
+  name: string,
+  value: string | string[]
+): void {
+  const lower = name.toLowerCase()
+  for (const existing of Object.keys(headers)) {
+    if (existing.toLowerCase() === lower && existing !== name) {
+      delete headers[existing]
+    }
+  }
+  headers[name] = value
+}
+
 function setupWebRequest(): void {
   const filter = {
     urls: [
-      '*://*.googlevideo.com/*',
-      '*://*.youtube.com/*',
-      '*://*.ytimg.com/*',
-      '*://*.ggpht.com/*',
-      '*://*.googleusercontent.com/*'
+      'https://*.googlevideo.com/*',
+      'https://*.youtube.com/*',
+      'https://*.ytimg.com/*',
+      'https://*.ggpht.com/*',
+      'https://*.googleusercontent.com/*'
     ]
   }
 
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    callback(ALLOWED_PERMISSIONS.has(permission))
+  })
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
+    return ALLOWED_PERMISSIONS.has(permission)
+  })
+
   session.defaultSession.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
     const requestHeaders = details.requestHeaders || {}
-    Object.assign(requestHeaders, YOUTUBE_REQUEST_GLOBALS)
+    for (const [k, v] of Object.entries(YOUTUBE_REQUEST_GLOBALS)) {
+      setHeaderDeduped(requestHeaders, k, v)
+    }
     callback({ requestHeaders })
   })
 
   session.defaultSession.webRequest.onHeadersReceived(filter, (details, callback) => {
     const responseHeaders = details.responseHeaders || {}
-    responseHeaders['Access-Control-Allow-Origin'] = ['*']
-    responseHeaders['Access-Control-Allow-Methods'] = ['GET, HEAD, OPTIONS']
-    responseHeaders['Access-Control-Allow-Headers'] = [
+    setHeaderDeduped(responseHeaders, 'Access-Control-Allow-Origin', ['*'])
+    setHeaderDeduped(responseHeaders, 'Access-Control-Allow-Methods', ['GET, HEAD, OPTIONS'])
+    setHeaderDeduped(responseHeaders, 'Access-Control-Allow-Headers', [
       'Range, Content-Type, Authorization, X-Client-Data, Accept, If-Range, If-None-Match, If-Modified-Since'
-    ]
-    responseHeaders['Access-Control-Expose-Headers'] = [
+    ])
+    setHeaderDeduped(responseHeaders, 'Access-Control-Expose-Headers', [
       'Content-Range, Content-Length, Accept-Ranges, Date, ETag'
-    ]
+    ])
     callback({ responseHeaders })
   })
 }
@@ -526,15 +595,11 @@ if (process.platform === 'win32') {
   )
 }
 
-// Single-instance lock MUST be acquired before `ready` — otherwise two
-// launches can both pass `whenReady`, both bind the media proxy / userData,
-// and the second one silently exits on Chromium's internal Singleton lock
-// with no window. The loser quits immediately; the winner restores/focuses
-// its window in the `second-instance` handler below.
-const gotSingleInstanceLock = app.requestSingleInstanceLock()
-if (!gotSingleInstanceLock) {
-  app.quit()
-}
+app.on('web-contents-created', (_event, contents) => {
+  contents.on('will-attach-webview', (event) => {
+    event.preventDefault()
+  })
+})
 
 function focusOrCreateWindow(): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -546,9 +611,11 @@ function focusOrCreateWindow(): void {
   }
 }
 
-app.on('second-instance', () => {
-  focusOrCreateWindow()
-})
+if (gotSingleInstanceLock) {
+  app.on('second-instance', () => {
+    focusOrCreateWindow()
+  })
+}
 
 // A stable AppUserModelID lets Windows group our `SystemMediaTransportControls`
 // "now playing" card, its media-key handling and any toast notifications under
@@ -564,61 +631,76 @@ if (process.platform === 'linux' && typeof app.setDesktopName === 'function') {
   app.setDesktopName('viewflux.desktop')
 }
 
-app.whenReady().then(async () => {
-  setupAppMenu()
-  setupWebRequest()
-  await store.ready()
-  const initialSettings = store.getSettings()
-  poTokenService.setOptions({
-    mode: initialSettings.poTokenMode,
-    externalUrl: initialSettings.externalPoTokenUrl,
-    manualToken: initialSettings.manualPoToken,
-    manualVisitorData: initialSettings.manualVisitorData
-  })
-  const base = await proxy.start()
-  youtube.setProxyBase(base)
-  registerIpc()
-  cleanupUpdater = initAutoUpdater()
-  createWindow()
+async function teardownServices(): Promise<void> {
+  cleanupUpdater?.()
+  cleanupUpdater = null
+  poTokenService.destroy()
+  await Promise.race([
+    Promise.allSettled([store.flush(), proxy.stop()]),
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, 2500)
+    })
+  ])
+}
 
-  nativeTheme.on('updated', () => {
-    const s = store.getSettings()
-    if (s.theme === 'system') {
-      applyNativeWindowTheme(s.theme, s.darkTint)
-    }
-  })
+if (gotSingleInstanceLock) {
+  app
+    .whenReady()
+    .then(async () => {
+      setupAppMenu()
+      setupWebRequest()
+      await store.ready()
+      const initialSettings = store.getSettings()
+      poTokenService.setOptions({
+        mode: initialSettings.poTokenMode,
+        externalUrl: initialSettings.externalPoTokenUrl,
+        manualToken: initialSettings.manualPoToken,
+        manualVisitorData: initialSettings.manualVisitorData
+      })
+      const base = await proxy.start()
+      youtube.setProxyBase(base)
+      registerIpc()
+      cleanupUpdater = initAutoUpdater({
+        onBeforeInstall: async () => {
+          isInstallingUpdate = true
+          isQuitting = true
+          await teardownServices()
+        }
+      })
+      createWindow()
 
-  app.on('activate', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) createWindow()
-  })
-})
+      nativeTheme.on('updated', () => {
+        const s = store.getSettings()
+        if (s.theme === 'system') {
+          applyNativeWindowTheme(s.theme, s.darkTint)
+        }
+      })
+
+      app.on('activate', () => {
+        if (!mainWindow || mainWindow.isDestroyed()) createWindow()
+      })
+    })
+    .catch((err) => {
+      console.error('[main] startup failed:', err)
+      app.exit(1)
+    })
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
 })
 
 app.on('before-quit', (event) => {
-  if (isQuitting) return
+  if (!gotSingleInstanceLock || isInstallingUpdate || isQuitting) return
   // Async cleanup (store flush + proxy stop + updater timers + pot minter) must finish
   // before exit, but Electron gives `before-quit` no async hook. Block the
-  // default quit, clean up with a timeout guard, then exit explicitly via
-  // app.exit() (not process.exit(), which skips Electron child teardown and
-  // leaves zombie GPU/zygote processes holding the Singleton lock on Linux).
+  // default quit, clean up with a timeout guard, then quit cleanly via app.quit()
+  // (keeping a short app.exit(0) fallback so Linux child teardown never hangs).
   event.preventDefault()
   isQuitting = true
-  void (async () => {
-    try {
-      cleanupUpdater?.()
-      cleanupUpdater = null
-      poTokenService.destroy()
-      await Promise.race([
-        Promise.allSettled([store.flush(), proxy.stop()]),
-        new Promise<void>((resolve) => {
-          setTimeout(resolve, 2500)
-        })
-      ])
-    } finally {
-      app.exit(0)
-    }
-  })()
+  void teardownServices().finally(() => {
+    const forceExit = setTimeout(() => app.exit(0), 1000)
+    forceExit.unref?.()
+    app.quit()
+  })
 })

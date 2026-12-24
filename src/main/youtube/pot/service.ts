@@ -32,6 +32,7 @@ export class PoTokenService {
 
   private challengeFetcher: (() => Promise<BotGuardChallenge>) | null = null
   private mintedCount = 0
+  private fallbackCount = 0
   private lastMintedAt: number | null = null
   private lastError: string | null = null
 
@@ -79,7 +80,9 @@ export class PoTokenService {
   async refresh(): Promise<boolean> {
     if (!this.challengeFetcher) return false
     this.tokenCache.clear()
-    return this.electronMinter.initialize(this.challengeFetcher, true)
+    const ok = await this.electronMinter.initialize(this.challengeFetcher, true)
+    if (ok) this.lastError = null
+    return ok
   }
 
   /**
@@ -259,6 +262,11 @@ export class PoTokenService {
       return
     }
     this.lastInvalidationByVideo.set(videoId, now)
+    if (this.lastInvalidationByVideo.size > MAX_CACHE_SIZE) {
+      for (const [k, ts] of this.lastInvalidationByVideo) {
+        if (now - ts >= MINTER_REFRESH_WINDOW_MS) this.lastInvalidationByVideo.delete(k)
+      }
+    }
     this.tokenCache.delete(videoId)
     this.invalidationTimestamps = this.invalidationTimestamps.filter(
       (ts) => now - ts < MINTER_REFRESH_WINDOW_MS
@@ -306,6 +314,8 @@ export class PoTokenService {
     if (source === 'botguard' || source === 'external') {
       this.mintedCount++
       this.lastMintedAt = now
+    } else if (source === 'coldstart') {
+      this.fallbackCount++
     }
 
     // Sweep expired entries before evicting valid LRU entries.
@@ -319,6 +329,10 @@ export class PoTokenService {
       if (!first) break
       this.tokenCache.delete(first)
     }
+  }
+
+  getFallbackCount(): number {
+    return this.fallbackCount
   }
 
   getStatus(): PoTokenStatus {

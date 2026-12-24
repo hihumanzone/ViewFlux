@@ -190,6 +190,21 @@
   --content-pad-top: 24px;
   --bottom-nav-h: 68px;
 
+  /* Canonical Z-Index Scale */
+  --z-base: 1;
+  --z-raised: 10;
+  --z-sticky: 20;
+  --z-sidebar: 25;
+  --z-titlebar: 30;
+  --z-floating: 90;
+  --z-skip-link: 100;
+  --z-miniplayer: 900;
+  --z-fullscreen: 950;
+  --z-popover: 1100;
+  --z-modal: 1200;
+  --z-toast: 1300;
+  --z-selection-pill: 1400;
+
   color-scheme: dark;
 }
 

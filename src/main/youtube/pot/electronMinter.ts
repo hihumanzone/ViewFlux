@@ -1,10 +1,35 @@
-import { BrowserWindow } from 'electron'
+import { BrowserWindow, session } from 'electron'
 import type { BotGuardChallenge, PoMinter } from './types'
 import { emitPlayerDebugLog } from '../../debugLogger'
 
 const WAA_REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo'
 const WAA_GENERATE_IT_URL = 'https://jnn-pa.googleapis.com/$rpc/google.internal.waa.v1.Waa/GenerateIT'
 const GOOGLE_API_KEY = 'AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw'
+const BOTGUARD_PARTITION = 'botguard'
+const BOTGUARD_ORIGIN_URL = 'https://www.youtube.com/robots.txt'
+const ALLOWED_INTERPRETER_HOSTS = ['.gstatic.com', '.google.com', '.googleapis.com', '.youtube.com', '.ytimg.com']
+const INTERPRETER_HASH_RE = /^[A-Za-z0-9_-]{8,128}$/
+
+function validateInterpreterUrl(raw: string): string {
+  const normalized = raw.startsWith('//') ? `https:${raw}` : raw
+  let parsed: URL
+  try {
+    parsed = new URL(normalized)
+  } catch {
+    throw new Error('Invalid BotGuard interpreter URL')
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('BotGuard interpreter URL must use HTTPS')
+  }
+  const host = parsed.hostname.toLowerCase()
+  const allowed =
+    host === 'youtube.com' ||
+    ALLOWED_INTERPRETER_HOSTS.some((suffix) => host.endsWith(suffix))
+  if (!allowed) {
+    throw new Error(`Disallowed BotGuard interpreter host: ${host}`)
+  }
+  return parsed.href
+}
 
 export class ElectronPoMinter implements PoMinter {
   private window: BrowserWindow | null = null
@@ -57,6 +82,10 @@ export class ElectronPoMinter implements PoMinter {
       return this.window
     }
 
+    const bgSession = session.fromPartition(BOTGUARD_PARTITION)
+    bgSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
+    bgSession.setPermissionCheckHandler(() => false)
+
     const win = new BrowserWindow({
       show: false,
       width: 400,
@@ -65,16 +94,24 @@ export class ElectronPoMinter implements PoMinter {
       focusable: false,
       title: 'ViewFlux BotGuard Runtime',
       webPreferences: {
+        partition: BOTGUARD_PARTITION,
         nodeIntegration: false,
-        contextIsolation: false, // Required for executing script within window scope
-        sandbox: false,
+        contextIsolation: true,
+        sandbox: true,
         backgroundThrottling: false
+      }
+    })
+
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    win.webContents.on('will-navigate', (event, targetUrl) => {
+      if (targetUrl !== BOTGUARD_ORIGIN_URL) {
+        event.preventDefault()
       }
     })
 
     // Load lightweight origin on youtube.com without pulling heavy front-page bundles
     try {
-      await win.loadURL('https://www.youtube.com/robots.txt')
+      await win.loadURL(BOTGUARD_ORIGIN_URL)
     } catch {
       // Aborts/redirects on robots.txt still establish the youtube.com origin
     }
@@ -136,9 +173,11 @@ export class ElectronPoMinter implements PoMinter {
         const challenge = await getChallenge()
         if (this.destroyed || this.generation !== myGen) return false
 
-        const scriptUrl = challenge.interpreterUrl.startsWith('http')
-          ? challenge.interpreterUrl
-          : `https:${challenge.interpreterUrl}`
+        const scriptUrl = validateInterpreterUrl(challenge.interpreterUrl)
+        // Note: Google's interpreterHash is an opaque version identifier (not a SHA-256 of the script).
+        if (challenge.interpreterHash && !INTERPRETER_HASH_RE.test(challenge.interpreterHash)) {
+          throw new Error('Unexpected BotGuard interpreterHash format')
+        }
 
         const scriptRes = await fetch(scriptUrl, {
           signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10_000)])

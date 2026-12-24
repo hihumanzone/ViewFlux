@@ -23,7 +23,7 @@
   inset: 0;
   width: 100vw;
   height: 100vh;
-  z-index: 1000;
+  z-index: var(--z-fullscreen);
   background: #000;
   aspect-ratio: auto;
   border-radius: 0;
@@ -720,7 +720,7 @@
   background: var(--primary);
 }
 
-.seek__sponsor-layer {
+.seek__sponsors {
   position: absolute;
   inset: 0;
   pointer-events: none;
@@ -749,7 +749,7 @@
 
 .seek__buffered,
 .seek__played,
-.seek__sponsor {
+.seek__sponsor-segment {
   position: absolute;
   top: 50%;
   left: 0;
@@ -763,10 +763,10 @@
 
 .seek:hover .seek__buffered,
 .seek:hover .seek__played,
-.seek:hover .seek__sponsor,
+.seek:hover .seek__sponsor-segment,
 .seek--scrubbing .seek__buffered,
 .seek--scrubbing .seek__played,
-.seek--scrubbing .seek__sponsor {
+.seek--scrubbing .seek__sponsor-segment {
   transform: scaleY(1.6);
 }
 
@@ -816,7 +816,7 @@
   transform: scaleY(1);
 }
 
-.seek__sponsor {
+.seek__sponsor-segment {
   border-radius: var(--r-full);
   opacity: 0.85;
 }
@@ -1656,7 +1656,7 @@
 /* ---- Floating left-click selection copy pill ---- */
 .selection-copy-pill {
   position: fixed;
-  z-index: 100000;
+  z-index: var(--z-selection-pill);
   display: inline-flex;
   align-items: center;
   gap: 6px;

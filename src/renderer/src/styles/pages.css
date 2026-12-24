@@ -22,7 +22,7 @@
   inset: 0;
   width: 100vw;
   height: 100vh;
-  z-index: 1000;
+  z-index: var(--z-fullscreen);
   background: var(--media-bg);
   display: flex;
   align-items: center;
@@ -528,7 +528,7 @@
   overflow: hidden;
   background: var(--media-bg);
   box-shadow: var(--shadow-3), 0 0 0 1px color-mix(in srgb, var(--outline-variant) 45%, transparent);
-  z-index: 1000;
+  z-index: var(--z-miniplayer);
   animation: miniplayer-in 240ms cubic-bezier(0.2, 0, 0, 1) both;
   will-change: transform, left, top, opacity;
 }

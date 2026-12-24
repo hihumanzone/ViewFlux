@@ -70,11 +70,17 @@ export class ErrorBoundary extends Component<Props, State> {
             <button
               className="btn btn--tonal"
               onClick={() => {
-                navigate('#/search?q=&f=all')
+                navigate('#/search')
                 this.setState({ error: null })
               }}
             >
               Go to search
+            </button>
+            <button
+              className="btn btn--outlined"
+              onClick={() => window.location.reload()}
+            >
+              Reload app
             </button>
           </div>
         </div>

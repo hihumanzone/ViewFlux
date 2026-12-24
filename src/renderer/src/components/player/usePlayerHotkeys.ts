@@ -12,6 +12,7 @@ export interface UsePlayerHotkeysProps {
   duration: number
   volume: number
   chapters?: Chapter[]
+  isLive?: boolean
   menuOpen: boolean
   hasError?: boolean
   fullscreen?: boolean
@@ -21,6 +22,8 @@ export interface UsePlayerHotkeysProps {
   onExpand?: () => void
   onClose?: () => void
   onDismissError?: () => void
+  onExitFullscreen?: () => void
+  onGoToLive?: () => void
   onTogglePlay: () => void
   onSeekBy: (delta: number) => void
   onSeekTo: (time: number) => void
@@ -39,11 +42,20 @@ export interface UsePlayerHotkeysProps {
   onNextVideo?: () => void
 }
 
+function isRangeControl(el: Element | null): boolean {
+  if (!el) return false
+  if (el.tagName === 'INPUT' && (el as HTMLInputElement).type?.toLowerCase() === 'range') {
+    return true
+  }
+  return el.getAttribute('role') === 'slider'
+}
+
 export function usePlayerHotkeys({
   containerRef,
   duration,
   volume,
   chapters = [],
+  isLive = false,
   menuOpen,
   hasError,
   fullscreen,
@@ -53,6 +65,8 @@ export function usePlayerHotkeys({
   onExpand,
   onClose,
   onDismissError,
+  onExitFullscreen,
+  onGoToLive,
   onTogglePlay,
   onSeekBy,
   onSeekTo,
@@ -73,8 +87,11 @@ export function usePlayerHotkeys({
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent | KeyboardEvent) => {
       const noMods = !event.ctrlKey && !event.metaKey && !event.altKey
+      const unshifted = noMods && !event.shiftKey
+      const active = document.activeElement
+      const onRange = isRangeControl(active)
 
-      if (noMods && /^[0-9]$/.test(event.key) && duration > 0) {
+      if (unshifted && /^[0-9]$/.test(event.key) && duration > 0 && !isLive) {
         event.preventDefault()
         onSeekTo((Number(event.key) / 10) * duration)
         onRevealControls()
@@ -88,7 +105,7 @@ export function usePlayerHotkeys({
         case 'Space':
         case 'k':
         case 'K':
-          if (!noMods) {
+          if (!unshifted) {
             handled = false
             break
           }
@@ -97,7 +114,7 @@ export function usePlayerHotkeys({
           break
         case 'j':
         case 'J':
-          if (!noMods) {
+          if (!unshifted) {
             handled = false
             break
           }
@@ -115,32 +132,38 @@ export function usePlayerHotkeys({
             onToggleLoop()
             break
           }
-          event.preventDefault()
-          onSeekBy(10)
-          break
-        case 'ArrowLeft':
-          if (event.altKey) {
+          if (event.shiftKey) {
             handled = false
             break
           }
           event.preventDefault()
-          if ((event.ctrlKey || event.metaKey) && chapters.length > 0) {
+          onSeekBy(10)
+          break
+        case 'ArrowLeft':
+          if (event.altKey || (onRange && noMods)) {
+            handled = false
+            break
+          }
+          if ((event.ctrlKey || event.metaKey) && !event.shiftKey && chapters.length > 0) {
+            event.preventDefault()
             onPreviousChapter()
-          } else if (noMods) {
+          } else if (unshifted) {
+            event.preventDefault()
             onSeekBy(-5)
           } else {
             handled = false
           }
           break
         case 'ArrowRight':
-          if (event.altKey) {
+          if (event.altKey || (onRange && noMods)) {
             handled = false
             break
           }
-          event.preventDefault()
-          if ((event.ctrlKey || event.metaKey) && chapters.length > 0) {
+          if ((event.ctrlKey || event.metaKey) && !event.shiftKey && chapters.length > 0) {
+            event.preventDefault()
             onNextChapter()
-          } else if (noMods) {
+          } else if (unshifted) {
+            event.preventDefault()
             onSeekBy(5)
           } else {
             handled = false
@@ -163,7 +186,7 @@ export function usePlayerHotkeys({
           onNextChapter()
           break
         case 'ArrowUp':
-          if (!noMods) {
+          if (!unshifted || onRange) {
             handled = false
             break
           }
@@ -171,7 +194,7 @@ export function usePlayerHotkeys({
           onChangeVolume(volume + 0.05)
           break
         case 'ArrowDown':
-          if (!noMods) {
+          if (!unshifted || onRange) {
             handled = false
             break
           }
@@ -180,7 +203,7 @@ export function usePlayerHotkeys({
           break
         case 'm':
         case 'M':
-          if (!noMods) {
+          if (!unshifted) {
             handled = false
             break
           }
@@ -189,7 +212,7 @@ export function usePlayerHotkeys({
           break
         case 'f':
         case 'F':
-          if (!noMods) {
+          if (!unshifted) {
             handled = false
             break
           }
@@ -207,16 +230,16 @@ export function usePlayerHotkeys({
           const selectedText = selection ? selection.toString() : ''
           const hasSelection = selectedText.trim().length > 0
 
-          if (isCtrlOrMeta && !event.altKey) {
+          if (isCtrlOrMeta && !event.altKey && !event.shiftKey) {
             if (hasSelection) {
-              void navigator.clipboard.writeText(selectedText).catch(() => undefined)
+              // Let browser/Electron handle native copy cleanly.
               return
             }
             event.preventDefault()
             onToggleCaptions()
             break
           }
-          if (!noMods) {
+          if (!unshifted) {
             handled = false
             break
           }
@@ -226,7 +249,7 @@ export function usePlayerHotkeys({
         }
         case 'd':
         case 'D':
-          if (noMods && onToggleDebugConsole) {
+          if (unshifted && onToggleDebugConsole) {
             event.preventDefault()
             onToggleDebugConsole()
           } else {
@@ -235,7 +258,7 @@ export function usePlayerHotkeys({
           break
         case 'r':
         case 'R':
-          if (noMods && onToggleLoop) {
+          if (unshifted && onToggleLoop) {
             event.preventDefault()
             onToggleLoop()
           } else {
@@ -260,7 +283,7 @@ export function usePlayerHotkeys({
           break
         case 'i':
         case 'I':
-          if (!noMods) {
+          if (!unshifted) {
             handled = false
             break
           }
@@ -286,7 +309,7 @@ export function usePlayerHotkeys({
           onStepSpeed(1)
           break
         case 'Home':
-          if (!noMods) {
+          if (!unshifted || onRange) {
             handled = false
             break
           }
@@ -294,9 +317,16 @@ export function usePlayerHotkeys({
           onSeekTo(0)
           break
         case 'End':
-          if (noMods && duration > 0) {
+          if (!unshifted || onRange) {
+            handled = false
+            break
+          }
+          if (isLive && onGoToLive) {
             event.preventDefault()
-            onSeekTo(duration - 0.1)
+            onGoToLive()
+          } else if (duration > 0) {
+            event.preventDefault()
+            onSeekTo(Math.max(0, duration - 0.1))
           } else {
             handled = false
           }
@@ -311,7 +341,8 @@ export function usePlayerHotkeys({
           } else if (hasError) {
             event.preventDefault()
             if (fullscreen) {
-              onToggleFullscreen()
+              if (onExitFullscreen) onExitFullscreen()
+              else onToggleFullscreen()
             } else if (onDismissError) {
               onDismissError()
             }
@@ -332,6 +363,7 @@ export function usePlayerHotkeys({
       duration,
       volume,
       chapters.length,
+      isLive,
       menuOpen,
       hasError,
       fullscreen,
@@ -341,6 +373,8 @@ export function usePlayerHotkeys({
       onExpand,
       onClose,
       onDismissError,
+      onExitFullscreen,
+      onGoToLive,
       onTogglePlay,
       onSeekBy,
       onSeekTo,
@@ -364,23 +398,25 @@ export function usePlayerHotkeys({
     const handleWindowKeyDown = (event: KeyboardEvent): void => {
       if (document.querySelector('.modal-backdrop')) return
       if (hasOpenDismissableLayer() && event.key !== 'Escape') return
+      if (event.key === 'Escape' && hasOpenDismissableLayer()) return
 
       const active = document.activeElement
       if (active && isTypingTarget(active)) return
 
-      // Only suppress Space default activation on non-player controls inside the player
-      // container; leave Page links/buttons untouched outside Watch view.
+      // While minimized to the floating corner player, do not hijack scrolling
+      // or browsing shortcuts unless focus is inside the miniplayer itself.
+      if (isMini && (!active || !containerRef.current?.contains(active))) {
+        if (event.key !== 'Escape') return
+      }
+
+      // Let focused buttons, links, and summaries handle Space natively.
       if (isSpaceKey(event) && active !== null && isActivatable(active)) {
-        if (containerRef.current?.contains(active)) {
-          event.preventDefault()
-        } else {
-          return
-        }
+        return
       }
       onKeyDown(event)
     }
 
     window.addEventListener('keydown', handleWindowKeyDown)
     return () => window.removeEventListener('keydown', handleWindowKeyDown)
-  }, [onKeyDown, containerRef])
+  }, [onKeyDown, containerRef, isMini])
 }

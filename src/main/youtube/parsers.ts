@@ -46,8 +46,13 @@ export function parseDurationText(raw: string | null | undefined): number | null
 }
 
 function parseClockParts(raw: string): number | null {
-  const parts = raw.trim().split(':').map((p) => Number.parseInt(p, 10))
-  if (parts.length === 0 || parts.some((p) => !Number.isFinite(p) || p < 0)) return null
+  const segs = raw.trim().split(':')
+  if (segs.length === 0 || segs.length > 3) return null
+  if (segs.some((s) => !/^\d+$/.test(s))) return null
+  const parts = segs.map((p) => Number.parseInt(p, 10))
+  if (parts.some((p) => !Number.isFinite(p) || p < 0)) return null
+  if (parts.length >= 2 && parts[parts.length - 1] >= 60) return null
+  if (parts.length === 3 && parts[1] >= 60) return null
   return parts.reduce((acc, p) => acc * 60 + p, 0)
 }
 
@@ -82,16 +87,18 @@ export function detectStreamFlags(opts: {
   const badgeLabels = (opts.badges ?? []).map((b: any) =>
     typeof b === 'string' ? b : safeText(b?.label ?? b?.text ?? b)
   )
+  // Require metadata phrasing or explicit badge labels so video titles like
+  // "Premiere Pro Tutorial" or "Live-Streamed Concert Audio" don't false-positive.
   const isPremiere = Boolean(
     opts.isPremiere ||
-      badgeLabels.some((label) => /premiere/i.test(label)) ||
-      texts.some((t) => /premiered?/i.test(t))
+      badgeLabels.some((label) => /^\s*(?:premiered?|upcoming premiere)\s*$/i.test(label)) ||
+      texts.some((t) => /^\s*premiered\b/i.test(t) || /\bpremiered\s+(?:on\s+|\d+|[A-Za-z]{3,9}\s+\d)/i.test(t))
   )
   const isStreamed = Boolean(
     !isLive &&
       (opts.hasStartTimestamp ||
-        badgeLabels.some((label) => /streamed/i.test(label)) ||
-        texts.some((t) => /streamed/i.test(t)))
+        badgeLabels.some((label) => /^\s*streamed(?:\s+live)?\s*$/i.test(label)) ||
+        texts.some((t) => /^\s*streamed\b/i.test(t) || /\bstreamed(?:\s+live)?\s+(?:on\s+|\d+|[A-Za-z]{3,9}\s+\d)/i.test(t)))
   )
   return { isLive, isPremiere, isStreamed }
 }
@@ -100,17 +107,20 @@ export { parseAgoDays }
 
 /** Some thumbnails come protocol-relative ("//yt3.ggpht.com/…"); make them absolute. */
 export function absUrl(url: string | null | undefined): string {
-  if (!url) return ''
-  if (url.startsWith('//')) return `https:${url}`
-  return url
+  if (!url || typeof url !== 'string') return ''
+  const trimmed = url.trim()
+  if (trimmed.startsWith('//')) return `https:${trimmed}`
+  if (/^https?:\/\//i.test(trimmed)) return trimmed
+  return ''
 }
 
 export function pickThumbnail(thumbs: ThumbLike[] | undefined, targetWidth = 480): string {
-  if (!thumbs || thumbs.length === 0) return ''
-  let best = thumbs[0]
-  let minDiff = Math.abs((best.width || 0) - targetWidth)
-  for (let i = 1; i < thumbs.length; i++) {
+  if (!Array.isArray(thumbs) || thumbs.length === 0) return ''
+  let best: ThumbLike | null = null
+  let minDiff = Infinity
+  for (let i = 0; i < thumbs.length; i++) {
     const t = thumbs[i]
+    if (!t || typeof t !== 'object' || !t.url) continue
     const diff = Math.abs((t.width || 0) - targetWidth)
     if (diff < minDiff) {
       minDiff = diff
@@ -378,9 +388,9 @@ export function parseDescriptionChapters(desc: string, duration: number): Chapte
 }
 
 export function finalizeChapters(chapters: Chapter[], duration: number): Chapter[] {
-  chapters.sort((a, b) => a.start - b.start)
+  const sorted = [...chapters].sort((a, b) => a.start - b.start)
   const unique: Chapter[] = []
-  for (const ch of chapters) {
+  for (const ch of sorted) {
     if (unique.length === 0 || unique[unique.length - 1].start !== ch.start) {
       unique.push({ ...ch })
     }

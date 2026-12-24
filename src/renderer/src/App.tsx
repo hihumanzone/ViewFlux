@@ -203,29 +203,31 @@ export function App(): React.JSX.Element {
           <ErrorBoundary resetKey={key}>{renderRoute(route)}</ErrorBoundary>
         )}
         {(activeWatch || miniClosing) && displayedWatch && (
-          <WatchPage
-            key={displayedWatch.videoId}
-            videoId={displayedWatch.videoId}
-            listId={displayedWatch.listId}
-            initialSeek={displayedWatch.time}
-            isMini={isMini}
-            miniClosing={miniClosing}
-            onClose={() => {
-              setActiveWatch(null)
-              clearPlaylistSession()
-              clearSleepTimer()
-            }}
-            onExpand={() =>
-              navigate(
-                displayedWatch.listId
-                  ? `#/watch/${displayedWatch.videoId}?list=${displayedWatch.listId}`
-                  : `#/watch/${displayedWatch.videoId}`
-              )
-            }
-            onAdvanceVideo={(nextId) =>
-              setActiveWatch((prev) => (prev ? { ...prev, videoId: nextId, time: 0 } : null))
-            }
-          />
+          <ErrorBoundary resetKey={`watch:${displayedWatch.videoId}`}>
+            <WatchPage
+              key={displayedWatch.videoId}
+              videoId={displayedWatch.videoId}
+              listId={displayedWatch.listId}
+              initialSeek={displayedWatch.time}
+              isMini={isMini}
+              miniClosing={miniClosing}
+              onClose={() => {
+                setActiveWatch(null)
+                clearPlaylistSession()
+                clearSleepTimer()
+              }}
+              onExpand={() =>
+                navigate(
+                  displayedWatch.listId
+                    ? `#/watch/${displayedWatch.videoId}?list=${displayedWatch.listId}`
+                    : `#/watch/${displayedWatch.videoId}`
+                )
+              }
+              onAdvanceVideo={(nextId) =>
+                setActiveWatch((prev) => (prev ? { ...prev, videoId: nextId, time: 0 } : null))
+              }
+            />
+          </ErrorBoundary>
         )}
       </main>
       <ScrollToTop />

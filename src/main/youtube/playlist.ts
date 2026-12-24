@@ -44,17 +44,21 @@ export class PlaylistService {
           header?.strapline_thumbnail ??
           header?.author?.thumbnails ??
           header?.artists?.[0]?.thumbnails
-        const artistAvatar =
-          pickThumbnail(Array.isArray(straplineThumbs) ? straplineThumbs : [straplineThumbs], 240) ||
-          null
+        const straplineList = Array.isArray(straplineThumbs)
+          ? straplineThumbs
+          : straplineThumbs
+            ? [straplineThumbs]
+            : []
+        const artistAvatar = pickThumbnail(straplineList, 240) || null
 
         const year = Array.isArray(header?.subtitle?.runs)
-          ? header.subtitle.runs.find((r: any) => /^\d{4}$/.test(text(r?.text ?? r)))?.text ?? null
+          ? text(header.subtitle.runs.find((r: any) => /^\d{4}$/.test(text(r?.text ?? r)))?.text) || null
           : null
         const count = album.contents?.length ?? null
         const countText = count != null ? `${count} songs` : null
         const thumbs = header?.thumbnail?.contents ?? header?.thumbnail
-        const thumbnail = pickThumbnail(Array.isArray(thumbs) ? thumbs : [thumbs], 480) || null
+        const thumbList = Array.isArray(thumbs) ? thumbs : thumbs ? [thumbs] : []
+        const thumbnail = pickThumbnail(thumbList, 480) || null
 
         const items = (album.contents ?? []).map((c: any) => {
           const trackArtistItem = (c.menu?.items as any[])?.find(

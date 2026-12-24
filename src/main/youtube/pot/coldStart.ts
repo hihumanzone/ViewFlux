@@ -7,6 +7,10 @@
  * immediate video playback start before the full 12-hour BotGuard minter is ready.
  */
 
+import { randomBytes } from 'node:crypto'
+
+const MAX_CONTENT_BINDING_BYTES = 240
+
 function toWebsafeBase64(bytes: Uint8Array): string {
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
     .toString('base64')
@@ -22,9 +26,14 @@ function toWebsafeBase64(bytes: Uint8Array): string {
  * @param clientState Client state identifier (defaults to 1)
  */
 export function createColdStartToken(contentBinding: string, clientState = 1): string {
-  const contentBindingBytes = new TextEncoder().encode(contentBinding)
+  const rawBytes = new TextEncoder().encode(contentBinding)
+  const contentBindingBytes =
+    rawBytes.length > MAX_CONTENT_BINDING_BYTES
+      ? rawBytes.subarray(0, MAX_CONTENT_BINDING_BYTES)
+      : rawBytes
   const timestamp = Math.floor(Date.now() / 1000)
-  const randomKeys = [Math.floor(Math.random() * 256), Math.floor(Math.random() * 256)]
+  const rand = randomBytes(2)
+  const randomKeys = [rand[0], rand[1]]
 
   const header = [
     randomKeys[0],
