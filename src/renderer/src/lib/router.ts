@@ -26,6 +26,14 @@ export function searchRoute(query: string, filter: SearchFilter = 'all'): string
   return qs ? `#/search?${qs}` : '#/search'
 }
 
+function safeDecodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
+}
+
 export function parse(hash: string): Route {
   const raw = hash.replace(/^#/, '')
   const [path, search = ''] = raw.split('?')
@@ -36,12 +44,12 @@ export function parse(hash: string): Route {
     case 'watch': {
       if (segments[1]) {
         const timeStr = params.get('t')
-        const timeVal = timeStr ? parseInt(timeStr, 10) : null
+        const timeVal = timeStr && /^\d+$/.test(timeStr.trim()) ? parseInt(timeStr, 10) : null
         return {
           name: 'watch',
-          videoId: segments[1],
+          videoId: safeDecodeSegment(segments[1]),
           listId: params.get('list'),
-          time: Number.isFinite(timeVal) && timeVal! > 0 ? timeVal : null
+          time: timeVal != null && Number.isFinite(timeVal) && timeVal > 0 ? timeVal : null
         }
       }
       return { name: 'search', query: '', filter: 'all' }
@@ -58,12 +66,12 @@ export function parse(hash: string): Route {
     case 'channels':
       return { name: 'channels', tab: params.get('tab') }
     case 'channel': {
-      const channelId = segments.slice(1).map(decodeURIComponent).join('/')
+      const channelId = segments.slice(1).map(safeDecodeSegment).join('/')
       if (channelId) return { name: 'channel', channelId, tab: params.get('tab') }
       return { name: 'search', query: '', filter: 'all' }
     }
     case 'ytpl':
-      if (segments[1]) return { name: 'ytpl', playlistId: segments[1] }
+      if (segments[1]) return { name: 'ytpl', playlistId: safeDecodeSegment(segments[1]) }
       return { name: 'search', query: '', filter: 'all' }
     case 'search':
       return { name: 'search', query: params.get('q') ?? '', filter: parseFilter(params.get('f')) }

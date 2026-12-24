@@ -1,8 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon, type IconName } from './Icons'
 import { Spinner } from './EmptyState'
-import { popDismissableLayer, pushDismissableLayer } from '../lib/keyboard'
+import { isTopDismissableLayer, popDismissableLayer, pushDismissableLayer } from '../lib/keyboard'
 import { usePresence } from '../lib/usePresence'
 
 /** Distance between the anchor and the panel, and the minimum gap to the window edges. */
@@ -116,15 +116,16 @@ export function Menu({
   header,
   children
 }: MenuProps): React.JSX.Element | null {
+  const layerId = `menu:${useId()}`
   const panelRef = useRef<HTMLDivElement>(null)
   const lastAnchorRef = useRef<HTMLElement | null>(null)
   const lastPortalTargetRef = useRef<HTMLElement | null>(null)
   const [placement, setPlacement] = useState<Placement | null>(null)
   const presence = usePresence(open, 170)
 
-  if (open && anchor) {
-    lastAnchorRef.current = anchor
-  }
+  useLayoutEffect(() => {
+    if (open && anchor) lastAnchorRef.current = anchor
+  }, [open, anchor])
   const effectiveAnchor = open ? anchor : (lastAnchorRef.current ?? anchor)
 
   const place = useCallback((): void => {
@@ -224,7 +225,7 @@ export function Menu({
   useEffect(() => {
     if (!open) return
     // Claim Escape while open so an enclosing Dialog leaves the key to us.
-    pushDismissableLayer()
+    pushDismissableLayer(layerId)
     const onPointerDown = (event: PointerEvent): void => {
       const target = event.target as Node | null
       if (!target) return
@@ -232,7 +233,7 @@ export function Menu({
       onClose()
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && isTopDismissableLayer(layerId)) {
         event.stopPropagation()
         onClose()
       }
@@ -242,9 +243,9 @@ export function Menu({
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onKeyDown, true)
-      popDismissableLayer()
+      popDismissableLayer(layerId)
     }
-  }, [open, anchor, onClose])
+  }, [open, anchor, onClose, layerId])
 
   if (!presence.mounted) return null
 
@@ -268,14 +269,15 @@ export function Menu({
     (effectiveAnchor?.closest('.player--fullscreen') as HTMLElement | null) ??
     (typeof document !== 'undefined' ? (document.fullscreenElement as HTMLElement | null) : null) ??
     (typeof document !== 'undefined' ? document.body : null)
-  if (open && resolvedTarget) {
-    lastPortalTargetRef.current = resolvedTarget
-  }
   const portalTarget = open
     ? resolvedTarget
     : (lastPortalTargetRef.current && lastPortalTargetRef.current.isConnected
         ? lastPortalTargetRef.current
         : resolvedTarget)
+
+  useLayoutEffect(() => {
+    if (open && resolvedTarget) lastPortalTargetRef.current = resolvedTarget
+  }, [open, resolvedTarget])
 
   if (!portalTarget) return null
 

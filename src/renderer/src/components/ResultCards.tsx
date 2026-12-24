@@ -29,7 +29,7 @@ export const ChannelCard = memo(function ChannelCard({
   const [bookmarkOpen, setBookmarkOpen] = useState(false)
   const bookmarkPresence = usePresence(bookmarkOpen, 200)
   const copyLink = useCopyLink()
-  const open = (): void => navigate(`#/channel/${channel.id}`)
+  const open = (): void => navigate(`#/channel/${encodeURIComponent(channel.id)}`)
 
   const channelName = safeText(channel.name) || 'Channel'
   const channelHandle = safeText(channel.handle)
@@ -153,6 +153,7 @@ export const PlaylistCard = memo(function PlaylistCard({
   saved?: boolean
 }): React.JSX.Element {
   const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null)
+  const { broken: thumbBroken, onError: onThumbError } = useBrokenImage(playlist.thumbnail)
   const copyLink = useCopyLink()
   const open = (): void => navigate(`#/ytpl/${playlist.id}`)
   // Prefer removal once it is saved, so the menu never lies about the state.
@@ -185,8 +186,15 @@ export const PlaylistCard = memo(function PlaylistCard({
       {...activationProps(open)}
     >
       <div className="pl-card__thumb-wrap">
-        {playlist.thumbnail ? (
-          <img className="pl-card__thumb" src={playlist.thumbnail} alt="" loading="lazy" />
+        {playlist.thumbnail && !thumbBroken ? (
+          <img
+            className="pl-card__thumb"
+            src={playlist.thumbnail}
+            alt=""
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={onThumbError}
+          />
         ) : (
           <div className="pl-card__thumb pl-card__thumb--fallback">
             <Icon name={playlist.isAlbum ? 'album' : 'playlist'} size={26} />

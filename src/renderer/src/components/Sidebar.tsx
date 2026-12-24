@@ -55,8 +55,9 @@ export function Sidebar(): React.JSX.Element {
       document.documentElement.style.removeProperty('--sidebar-w')
     } else {
       const savedW = readStoredWithLegacy('viewflux.sidebar-w', 'libretube.sidebar-w')
-      if (savedW) {
-        document.documentElement.style.setProperty('--sidebar-w', savedW)
+      const parsed = savedW ? Number.parseInt(savedW, 10) : NaN
+      if (Number.isFinite(parsed) && parsed >= 160 && parsed <= 380) {
+        document.documentElement.style.setProperty('--sidebar-w', `${parsed}px`)
       }
     }
   }, [collapsed])
@@ -123,7 +124,33 @@ export function Sidebar(): React.JSX.Element {
     <nav ref={navRef} className="sidebar" aria-label="Primary">
       <div
         className="sidebar__resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize sidebar"
+        tabIndex={0}
         onPointerDown={handleResizePointerDown}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault()
+            const cur = navRef.current?.offsetWidth ?? 240
+            if (cur <= 176) {
+              setCollapsed(true)
+            } else {
+              const next = Math.max(160, cur - 16)
+              document.documentElement.style.setProperty('--sidebar-w', `${next}px`)
+              writeStored('viewflux.sidebar-w', `${next}px`)
+            }
+          } else if (e.key === 'ArrowRight') {
+            e.preventDefault()
+            if (collapsed) {
+              setCollapsed(false)
+            } else {
+              const next = Math.min(380, (navRef.current?.offsetWidth ?? 240) + 16)
+              document.documentElement.style.setProperty('--sidebar-w', `${next}px`)
+              writeStored('viewflux.sidebar-w', `${next}px`)
+            }
+          }
+        }}
         title="Drag to resize sidebar (drag below 140px to collapse)"
       />
       <div className="sidebar__brand">

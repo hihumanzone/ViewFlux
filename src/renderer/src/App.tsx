@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { TitleBar } from './components/TitleBar'
 import { Sidebar } from './components/Sidebar'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { ShortcutsDialog } from './components/ShortcutsDialog'
 import { ScrollToTop } from './components/ScrollToTop'
 import { SelectionCopyTooltip } from './components/SelectionCopyTooltip'
+import { hasOpenDismissableLayer } from './lib/keyboard'
 import { goBack, goForward, navigate, parse, useRoute, type Route } from './lib/router'
-import { scrollPageToTop } from './lib/scroll'
+import { pageScroller, scrollPageToTop } from './lib/scroll'
 import { clearPlaylistSession } from './lib/playlistSession'
 import { clearSleepTimer } from './lib/sleepTimer'
 import { usePresence, usePresenceValue } from './lib/usePresence'
@@ -88,15 +89,44 @@ export function App(): React.JSX.Element {
   )
 
 
-  // Reset page scroller to top on route change
-  useEffect(() => {
-    scrollPageToTop('auto')
-  }, [key])
+  // Preserve vertical scroll position per route key across Back/Forward switches.
+  const scrollPositionsRef = useRef<Map<string, number>>(new Map())
+  const prevKeyRef = useRef<string>(key)
 
   useEffect(() => {
-    // 1. Prevent default native drag ghosts (localhost URLs / images)
+    const scroller = pageScroller()
+    const prevKey = prevKeyRef.current
+    if (prevKey === key) return
+    if (scroller && !prevKey.startsWith('watch:')) {
+      scrollPositionsRef.current.set(prevKey, scroller.scrollTop)
+      // Cap stored scroll positions to avoid unbounded growth.
+      if (scrollPositionsRef.current.size > 40) {
+        const oldest = scrollPositionsRef.current.keys().next().value
+        if (oldest !== undefined) scrollPositionsRef.current.delete(oldest)
+      }
+    }
+    prevKeyRef.current = key
+    if (route.name === 'watch') {
+      scrollPageToTop('auto')
+      return
+    }
+    const saved = scrollPositionsRef.current.get(key)
+    if (scroller && saved != null && saved > 0) {
+      requestAnimationFrame(() => {
+        if (scroller.isConnected) scroller.scrollTop = saved
+      })
+    } else {
+      scrollPageToTop('auto')
+    }
+  }, [key, route.name])
+
+  useEffect(() => {
+    // 1. Prevent native drag ghosts on links and images while keeping text draggable.
     const handleDragStart = (e: DragEvent): void => {
-      e.preventDefault()
+      const target = e.target as HTMLElement | null
+      if (target?.closest('img, a[href], .sidebar__resizer, .player__stage')) {
+        e.preventDefault()
+      }
     }
 
     // 2. Track keyboard vs pointer modality
@@ -127,15 +157,14 @@ export function App(): React.JSX.Element {
       // behaves. Escape gives the field back, so a stray keypress does not
       // silently steal focus while the user is browsing.
       if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (isTypingTarget(document.activeElement)) return
+        if (isTypingTarget(document.activeElement) || hasOpenDismissableLayer()) return
         e.preventDefault()
         window.dispatchEvent(new CustomEvent('viewflux:focus-search'))
         return
       }
 
-      // Ctrl/Cmd+F is find-on-the-page in every other app, and there is nothing
-      // useful for it to do here. The search field is the closest equivalent.
       if (e.key === 'f' && (e.ctrlKey || e.metaKey) && !e.shiftKey) {
+        if (hasOpenDismissableLayer()) return
         e.preventDefault()
         window.dispatchEvent(new CustomEvent('viewflux:focus-search'))
         return
@@ -143,7 +172,7 @@ export function App(): React.JSX.Element {
 
       // `?` opens keyboard shortcuts cheat sheet
       if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (isTypingTarget(document.activeElement)) return
+        if (isTypingTarget(document.activeElement) || hasOpenDismissableLayer()) return
         e.preventDefault()
         setShortcutsOpen(true)
       }
@@ -155,8 +184,10 @@ export function App(): React.JSX.Element {
       // so subsequent shortcut keypresses (like Space, Arrows, letters) don't
       // trap focus or trigger unwanted focus borders on previously clicked elements.
       const target = e.target as HTMLElement | null
-      const isInput = target?.closest('input, textarea, select, [contenteditable="true"]')
-      if (!isInput && document.activeElement && document.activeElement !== document.body) {
+      const keepFocus = target?.closest(
+        'input, textarea, select, [contenteditable="true"], [role="slider"]'
+      )
+      if (!keepFocus && document.activeElement && document.activeElement !== document.body) {
         (document.activeElement as HTMLElement).blur?.()
       }
     }
@@ -175,15 +206,16 @@ export function App(): React.JSX.Element {
     }
   }, [])
 
+  const routeListId = route.name === 'watch' ? route.listId : null
   // Exit fullscreen if navigating away from watch screen, or clear playlist session when exiting playlist
   useEffect(() => {
     if (route.name !== 'watch' && typeof document !== 'undefined' && document.fullscreenElement) {
       void document.exitFullscreen().catch(() => undefined)
     }
-    if (!activeWatch?.listId && (route.name !== 'watch' || !route.listId)) {
+    if (!activeWatch?.listId && (route.name !== 'watch' || !routeListId)) {
       clearPlaylistSession()
     }
-  }, [route.name, route.name === 'watch' ? route.listId : null, activeWatch?.listId])
+  }, [route.name, routeListId, activeWatch?.listId])
 
   return (
     <div className="app">

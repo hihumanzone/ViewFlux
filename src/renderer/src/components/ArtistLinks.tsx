@@ -93,7 +93,7 @@ export const ArtistLinks = memo(function ArtistLinks({
         const showSeparator = index > 0
 
         return (
-          <span key={index} className="artist-links__item">
+          <span key={item.id ?? `${item.name}-${index}`} className="artist-links__item">
             {showSeparator && <span className="artist-links__sep">, </span>}
             <button
               type="button"
@@ -102,7 +102,7 @@ export const ArtistLinks = memo(function ArtistLinks({
               onClick={(e) => {
                 e.stopPropagation()
                 if (item.id) {
-                  navigate(`#/channel/${item.id}`)
+                  navigate(`#/channel/${encodeURIComponent(item.id)}`)
                 } else {
                   navigate(`#/search?q=${encodeURIComponent(item.name)}&f=channels`)
                 }

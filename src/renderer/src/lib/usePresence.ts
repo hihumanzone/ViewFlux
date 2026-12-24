@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 /** Checks whether ViewFlux or the host OS currently requests reduced motion. */
 export function isReducedMotionActive(): boolean {
@@ -34,7 +34,9 @@ export function usePresence(active: boolean, durationMs = 180): PresenceState {
   const [mounted, setMounted] = useState(active)
   const timerRef = useRef<number | null>(null)
   const mountedRef = useRef(mounted)
-  mountedRef.current = mounted
+  useLayoutEffect(() => {
+    mountedRef.current = mounted
+  }, [mounted])
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {

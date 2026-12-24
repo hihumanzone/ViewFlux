@@ -1,16 +1,5 @@
 import type { KeyboardEvent } from 'react'
 
-/**
- * Keyboard helpers for the large clickable surfaces — video/channel/playlist
- * cards and saved-channel tiles.
- *
- * These are styled as links but rendered as `<article>`/`<div>` so the markup
- * stays semantic and we avoid nesting a real `<button>` inside the author
- * button. That means they are not natively activatable, so each one needs the
- * same role + key handling, and all of them forgot it before this module
- * existed.
- */
-
 /** Enter or Space: the two keys that activate a native `<button>`. */
 function isActivationKey(event: KeyboardEvent): boolean {
   return event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar'
@@ -18,8 +7,7 @@ function isActivationKey(event: KeyboardEvent): boolean {
 
 /**
  * True when the event came from a nested control that already handles the key
- * itself — a channel-name button, an overflow menu, a text input. Without this
- * check, pressing Enter on a focused author button would also open the card.
+ * itself — a channel-name button, an overflow menu, a text input.
  */
 function isFromNestedControl(event: KeyboardEvent): boolean {
   const target = event.currentTarget as HTMLElement | null
@@ -29,18 +17,12 @@ function isFromNestedControl(event: KeyboardEvent): boolean {
   if (origin.tagName === 'INPUT' || origin.tagName === 'TEXTAREA' || origin.tagName === 'SELECT') {
     return true
   }
-  // Any element that is itself a control, rather than a span of plain text.
   return origin !== target && origin.closest('button, a[href], [role="button"]') !== null
 }
 
 /**
- * Props that make a non-interactive element behave like a button: the role,
- * the tab stop, and the key handling that calls `onActivate`.
- *
- * Spread onto the root of a card:
- * ```tsx
- * <article className="video-card" {...activationProps(open)}>
- * ```
+ * Props that make a non-interactive element behave like a button: role,
+ * tab stop, and Enter/Space key activation.
  */
 export function activationProps(onActivate: () => void): {
   role: 'button'
@@ -53,8 +35,6 @@ export function activationProps(onActivate: () => void): {
     onKeyDown: (event) => {
       if (isFromNestedControl(event)) return
       if (!isActivationKey(event)) return
-      // Space would otherwise scroll the page, and Enter on a nested anchor
-      // would activate the card as well as its own target.
       event.preventDefault()
       onActivate()
     }
@@ -62,30 +42,36 @@ export function activationProps(onActivate: () => void): {
 }
 
 /**
- * A count of dismissable layers (menus, popups) that are currently open.
+ * LIFO stack of open dismissable layers (dialogs, menus, popovers).
  *
- * This exists because of a genuine ordering problem, not for tidiness. Dialog
- * and Menu both need Escape, both register a capture-phase listener on
- * `window`, and `stopPropagation()` does not stop *other* listeners on the same
- * node — only `stopImmediatePropagation()` does, and that still only affects
- * listeners registered after the one that calls it. The Dialog's listener is
- * always registered first (the dialog opens before the menu inside it), so
- * without this counter pressing Escape to dismiss a folder dropdown would
- * tear down the whole dialog and lose the user's edits.
- *
- * The innermost layer therefore wins: the dialog asks `hasOpenDismissableLayer()`
- * first and does nothing if a menu owns the key.
+ * Every layer pushes its unique ID on open and pops it on close. Escape checks
+ * `isTopDismissableLayer(id)` so only the topmost layer dismisses itself —
+ * nested dialogs and menus inside dialogs always unwind strictly inside-out.
  */
-let dismissableLayers = 0
+const layerStack: string[] = []
+let fallbackSeq = 0
 
-export function pushDismissableLayer(): void {
-  dismissableLayers += 1
+export function pushDismissableLayer(id?: string): string {
+  const layerId = id ?? `layer-${++fallbackSeq}`
+  const existing = layerStack.indexOf(layerId)
+  if (existing !== -1) layerStack.splice(existing, 1)
+  layerStack.push(layerId)
+  return layerId
 }
 
-export function popDismissableLayer(): void {
-  dismissableLayers = Math.max(0, dismissableLayers - 1)
+export function popDismissableLayer(id?: string): void {
+  if (!id) {
+    layerStack.pop()
+    return
+  }
+  const idx = layerStack.lastIndexOf(id)
+  if (idx !== -1) layerStack.splice(idx, 1)
+}
+
+export function isTopDismissableLayer(id: string): boolean {
+  return layerStack.length > 0 && layerStack[layerStack.length - 1] === id
 }
 
 export function hasOpenDismissableLayer(): boolean {
-  return dismissableLayers > 0
+  return layerStack.length > 0
 }

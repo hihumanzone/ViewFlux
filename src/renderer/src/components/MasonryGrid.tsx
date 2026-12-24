@@ -87,8 +87,8 @@ export const MasonryGrid = memo(function MasonryGrid({
       className={['masonry-grid', className].filter(Boolean).join(' ')}
       style={{
         ...style,
-        ['--masonry-gap' as any]: `${gap}px`
-      }}
+        '--masonry-gap': `${gap}px`
+      } as CSSProperties}
     >
       {columnBuckets.map((bucket, colIndex) => (
         <div key={colIndex} className="masonry-grid__column">

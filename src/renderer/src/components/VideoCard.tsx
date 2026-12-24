@@ -66,6 +66,7 @@ export const VideoCard = memo(function VideoCard({
             src={video.thumbnail}
             alt=""
             loading="lazy"
+            referrerPolicy="no-referrer"
             onError={onThumbError}
           />
         ) : (
@@ -127,7 +128,7 @@ export const VideoCard = memo(function VideoCard({
                       onClick={(event) => {
                         event.stopPropagation()
                         if (video.authorId) {
-                          navigate(`#/channel/${video.authorId}`)
+                          navigate(`#/channel/${encodeURIComponent(video.authorId)}`)
                         } else if (author) {
                           navigate(`#/search?q=${encodeURIComponent(author)}&f=channels`)
                         }
@@ -167,7 +168,7 @@ export const VideoCard = memo(function VideoCard({
                     onClick={(event) => {
                       event.stopPropagation()
                       if (video.authorId) {
-                        navigate(`#/channel/${video.authorId}`)
+                        navigate(`#/channel/${encodeURIComponent(video.authorId)}`)
                       } else if (author) {
                         navigate(`#/search?q=${encodeURIComponent(author)}&f=channels`)
                       }

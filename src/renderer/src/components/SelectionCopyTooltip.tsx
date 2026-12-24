@@ -109,14 +109,28 @@ export function SelectionCopyTooltip(): React.JSX.Element | null {
       checkSelection()
     }
 
+    const handleDismiss = (): void => {
+      setPos(null)
+    }
+
+    const handleKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setPos(null)
+    }
+
     document.addEventListener('pointerdown', handlePointerDown, { capture: true })
     document.addEventListener('pointerup', handlePointerUp)
     document.addEventListener('selectionchange', handleSelectionChange)
+    window.addEventListener('scroll', handleDismiss, true)
+    window.addEventListener('resize', handleDismiss)
+    window.addEventListener('keydown', handleKeyDown)
 
     return () => {
       document.removeEventListener('pointerdown', handlePointerDown, { capture: true })
       document.removeEventListener('pointerup', handlePointerUp)
       document.removeEventListener('selectionchange', handleSelectionChange)
+      window.removeEventListener('scroll', handleDismiss, true)
+      window.removeEventListener('resize', handleDismiss)
+      window.removeEventListener('keydown', handleKeyDown)
       if (timerRef.current) window.clearTimeout(timerRef.current)
       if (upTimerRef.current) window.clearTimeout(upTimerRef.current)
     }

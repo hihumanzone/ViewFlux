@@ -38,13 +38,28 @@ function smoothScrollElementToTop(element: HTMLElement, duration = 320): void {
 
   const startTime = performance.now()
 
-  // User wheel or touch interrupts the smooth animation naturally
+  // User wheel, touch, or scroll-key input interrupts the smooth animation naturally.
   const onUserInterrupt = (): void => stopActiveScroll()
+  const onKeyInterrupt = (event: KeyboardEvent): void => {
+    if (
+      event.key === 'ArrowUp' ||
+      event.key === 'ArrowDown' ||
+      event.key === 'PageUp' ||
+      event.key === 'PageDown' ||
+      event.key === 'Home' ||
+      event.key === 'End' ||
+      event.key === ' '
+    ) {
+      stopActiveScroll()
+    }
+  }
   element.addEventListener('wheel', onUserInterrupt, { passive: true })
   element.addEventListener('touchstart', onUserInterrupt, { passive: true })
+  window.addEventListener('keydown', onKeyInterrupt, { passive: true })
   cancelListeners = () => {
     element.removeEventListener('wheel', onUserInterrupt)
     element.removeEventListener('touchstart', onUserInterrupt)
+    window.removeEventListener('keydown', onKeyInterrupt)
   }
 
   function step(currentTime: number): void {

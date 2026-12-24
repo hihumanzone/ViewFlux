@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Slider } from './Slider'
 
 interface SliderFieldProps {
@@ -64,9 +64,10 @@ export function SliderField({
     `${Number(input.toFixed(precision))}${suffix}`
   const [draft, setDraft] = useState<string | null>(null)
   const draggingRef = useRef(false)
-  // Read the newest value from listeners without re-binding them on every step.
   const valueRef = useRef(value)
-  valueRef.current = value
+  useLayoutEffect(() => {
+    valueRef.current = value
+  }, [value])
 
   useEffect(() => {
     setDraft(null)

@@ -7,6 +7,7 @@ export interface RemotePlaylistState {
   loading: boolean
   loadingMore: boolean
   error: string | null
+  loadMoreError: string | null
   hasMore: boolean
   loadMore: () => void
   reload: () => void
@@ -24,6 +25,7 @@ export function useRemotePlaylist(playlistId: string | null): RemotePlaylistStat
   const [loading, setLoading] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
   const [nonce, setNonce] = useState(0)
   const genRef = useRef(0)
 
@@ -34,6 +36,7 @@ export function useRemotePlaylist(playlistId: string | null): RemotePlaylistStat
     setContinuation(null)
     setLoadingMore(false)
     setError(null)
+    setLoadMoreError(null)
     if (!playlistId) {
       setLoading(false)
       return
@@ -61,6 +64,7 @@ export function useRemotePlaylist(playlistId: string | null): RemotePlaylistStat
     if (!continuation || loadingMore) return
     const gen = genRef.current
     setLoadingMore(true)
+    setLoadMoreError(null)
     void window.api
       .remotePlaylistMore(continuation)
       .then((next) => {
@@ -71,8 +75,10 @@ export function useRemotePlaylist(playlistId: string | null): RemotePlaylistStat
         })
         setContinuation(next.continuation)
       })
-      .catch(() => {
-        if (genRef.current === gen) setContinuation(null)
+      .catch((err: unknown) => {
+        if (genRef.current === gen) {
+          setLoadMoreError(err instanceof Error ? err.message : 'Failed to load more items')
+        }
       })
       .finally(() => {
         if (genRef.current === gen) setLoadingMore(false)
@@ -87,6 +93,7 @@ export function useRemotePlaylist(playlistId: string | null): RemotePlaylistStat
     loading,
     loadingMore,
     error,
+    loadMoreError,
     hasMore: Boolean(continuation),
     loadMore,
     reload
