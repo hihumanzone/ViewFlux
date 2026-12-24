@@ -42,9 +42,12 @@ export function PlaylistsPage(): React.JSX.Element {
         toast(`Created “${value}”`)
       } else {
         await window.api.renamePlaylist(dialog.playlist.id, value)
+        toast(`Renamed to “${value}”`)
       }
       await refreshPlaylists()
       setDialog(null)
+    } catch {
+      toast(dialog.mode === 'create' ? 'Could not create playlist' : 'Could not rename playlist')
     } finally {
       setBusy(false)
     }
@@ -60,9 +63,13 @@ export function PlaylistsPage(): React.JSX.Element {
       { confirmLabel: youtube ? 'Remove' : 'Delete', danger: true }
     )
     if (!ok) return
-    await window.api.deletePlaylist(playlist.id)
-    await refreshPlaylists()
-    toast(youtube ? 'Removed from playlists' : 'Playlist deleted')
+    try {
+      await window.api.deletePlaylist(playlist.id)
+      await refreshPlaylists()
+      toast(youtube ? 'Removed from playlists' : 'Playlist deleted')
+    } catch {
+      toast(youtube ? 'Could not remove playlist' : 'Could not delete playlist')
+    }
   }
 
   return (
@@ -112,7 +119,13 @@ export function PlaylistsPage(): React.JSX.Element {
               >
                 <div className="playlist-card__media">
                   {thumb ? (
-                    <img className="playlist-card__thumb" src={thumb} alt="" loading="lazy" />
+                    <img
+                      className="playlist-card__thumb"
+                      src={thumb}
+                      alt=""
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
+                    />
                   ) : (
                     <div className="playlist-card__icon">
                       <Icon name={youtube ? 'playlist' : 'bookmarkFilled'} size={44} />

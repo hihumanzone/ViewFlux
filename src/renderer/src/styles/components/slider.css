@@ -1,0 +1,269 @@
+/* ============================================================
+   Material 3 Expressive Slider (Google M3 Expressive Specification)
+   ============================================================ */
+
+.m3-slider {
+  --m3-track-h: 22px;
+  --m3-thumb-w: 4px;
+  --m3-thumb-half-w: 2px;
+  --m3-thumb-h: 34px;
+  --m3-gap: 5px;
+  --m3-dot-size: 4px;
+  --m3-outer-r: 6px;
+  --m3-inner-r: 3px;
+
+  --m3-active-color: var(--primary);
+  --m3-inactive-color: color-mix(in srgb, var(--primary) 18%, var(--surface-3));
+  --m3-handle-color: var(--primary);
+  --m3-active-dot-color: var(--on-primary);
+  --m3-inactive-dot-color: var(--primary);
+
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 38px;
+  user-select: none;
+  touch-action: none;
+}
+
+/* Size Variants */
+.m3-slider--sm {
+  --m3-track-h: 16px;
+  --m3-thumb-w: 4px;
+  --m3-thumb-half-w: 2px;
+  --m3-thumb-h: 24px;
+  --m3-gap: 4px;
+  --m3-dot-size: 3px;
+  --m3-outer-r: 4px;
+  --m3-inner-r: 2px;
+  height: 28px;
+}
+
+/* Accent Variants */
+.m3-slider--tertiary {
+  --m3-active-color: var(--tertiary);
+  --m3-inactive-color: color-mix(in srgb, var(--tertiary) 20%, var(--surface-3));
+  --m3-handle-color: var(--tertiary);
+  --m3-active-dot-color: var(--on-tertiary);
+  --m3-inactive-dot-color: var(--tertiary);
+}
+
+/* Native Accessible Input (Stretched, transparent, receives keyboard & pointer events) */
+.m3-slider__native {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+  z-index: 3;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  outline: none !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+.m3-slider__native:focus,
+.m3-slider__native:active,
+.m3-slider:focus,
+.m3-slider:focus-within {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+.m3-slider__native::-webkit-slider-runnable-track {
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  border: none;
+}
+
+.m3-slider__native::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: var(--m3-thumb-w);
+  height: 100%;
+  background: transparent;
+  border: none;
+}
+
+/* Visual Stage */
+.m3-slider__visual {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* Active Track: Boxy rectangular bar with subtle rounded corners */
+.m3-slider__track-active {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  height: var(--m3-track-h);
+  border-radius: var(--m3-outer-r) var(--m3-inner-r) var(--m3-inner-r) var(--m3-outer-r);
+  background: var(--m3-active-color);
+  width: max(0px, calc(var(--p) * (100% - var(--m3-thumb-w)) - var(--m3-gap)));
+  transition: height var(--t-fast) var(--ease-spring),
+    background var(--t-fast) var(--ease-out);
+}
+
+.m3-slider__track-active--full {
+  border-radius: var(--m3-outer-r);
+}
+
+.m3-slider__track-active--hidden {
+  opacity: 0;
+  visibility: hidden;
+}
+
+/* Inactive Track: Boxy rectangular bar with subtle rounded corners */
+.m3-slider__track-inactive {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  height: var(--m3-track-h);
+  border-radius: var(--m3-inner-r) var(--m3-outer-r) var(--m3-outer-r) var(--m3-inner-r);
+  background: var(--m3-inactive-color);
+  left: calc(var(--m3-thumb-w) + var(--m3-gap) + var(--p) * (100% - var(--m3-thumb-w)));
+  transition: height var(--t-fast) var(--ease-spring),
+    background var(--t-fast) var(--ease-out);
+}
+
+.m3-slider__track-inactive--full {
+  border-radius: var(--m3-outer-r);
+}
+
+.m3-slider__track-inactive--hidden {
+  opacity: 0;
+  visibility: hidden;
+}
+
+/* Handle: Crisp vertical pill handle */
+.m3-slider__handle {
+  position: absolute;
+  top: 50%;
+  left: calc(var(--m3-thumb-half-w) + var(--p) * (100% - var(--m3-thumb-w)));
+  transform: translate(-50%, -50%);
+  width: var(--m3-thumb-w);
+  height: var(--m3-thumb-h);
+  border-radius: var(--r-full);
+  background: var(--m3-handle-color);
+  outline: none !important;
+  border: none !important;
+  box-shadow: none !important;
+  transition: transform var(--t-fast) var(--ease-spring),
+    background var(--t-fast) var(--ease-out);
+}
+
+/* Stop Indicators (Discrete & Ceiling Dots) */
+.m3-slider__stops {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.m3-slider__stop-dot {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: var(--m3-dot-size);
+  height: var(--m3-dot-size);
+  border-radius: var(--r-full);
+  pointer-events: none;
+  transition: background var(--t-fast) var(--ease-out), opacity var(--t-fast) var(--ease-out);
+}
+
+.m3-slider__stop-dot--active {
+  background: var(--m3-active-dot-color);
+  opacity: 0.85;
+}
+
+.m3-slider__stop-dot--inactive {
+  background: var(--m3-inactive-dot-color);
+  opacity: 0.9;
+}
+
+/* Ceiling Stop Dot inside the right end of inactive track */
+.m3-slider__stop-dot--end {
+  right: 8px;
+  left: auto;
+  transform: translate(50%, -50%);
+  background: var(--m3-inactive-dot-color);
+}
+
+/* Hover: subtle color tint on inactive track */
+.m3-slider:hover .m3-slider__track-inactive {
+  background: color-mix(in srgb, var(--primary) 22%, var(--surface-3));
+}
+
+.m3-slider--tertiary:hover .m3-slider__track-inactive {
+  background: color-mix(in srgb, var(--tertiary) 22%, var(--surface-3));
+}
+
+/* Active / Dragging: clean solid handle, no weird borders */
+.m3-slider--dragging .m3-slider__handle,
+.m3-slider:active .m3-slider__handle {
+  outline: none !important;
+  box-shadow: none !important;
+  border: none !important;
+}
+
+/* Keyboard navigation only: accessible focus outline around slider */
+.m3-slider__native:focus-visible ~ .m3-slider__visual {
+  border-radius: 8px;
+  outline: 2px solid color-mix(in srgb, var(--primary) 70%, transparent);
+  outline-offset: 4px;
+}
+
+/* Disabled */
+.m3-slider--disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+/* Fallback for standalone <input type="range" class="slider"> */
+.slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 38px;
+  background: transparent;
+  cursor: pointer;
+  width: 100%;
+}
+
+.slider::-webkit-slider-runnable-track {
+  height: 22px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--primary) 18%, var(--surface-3));
+  transition: height var(--t-fast) var(--ease-out), background var(--t-fast) var(--ease-out);
+}
+
+.slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 4px;
+  height: 34px;
+  margin-top: -6px;
+  border: none;
+  border-radius: var(--r-full);
+  background: var(--primary);
+  box-shadow: none;
+  transition: transform var(--t-fast) var(--ease-spring);
+}
+
+.slider:hover::-webkit-slider-thumb {
+  transform: scaleY(1.04);
+}
+
+.slider:active::-webkit-slider-thumb {
+  width: 4px;
+  transform: none;
+  box-shadow: none;
+}

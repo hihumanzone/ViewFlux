@@ -6,19 +6,19 @@ ViewFlux Desktop has undergone a deep, extensive frontend UI/UX refactor adherin
 
 ## 1. Visual Design & Design System
 
-### 1.1 Tonal Surface Architecture
-Material 3 Expressive replaces flat neutral dark grays with a warm, luminous aubergine/plum chromatic surface hierarchy:
+### 1.1 Multi-Theme Surface Architecture
+ViewFlux supports five theme modes (`dark` blue-tinted default, `neutral` gray, `amoled` pure black, `light`, and `system`), selectable dark background tints, 10 accent palettes (plus a contrast-auto-tuned custom hex picker), and a High Contrast toggle. All canonical tokens live in `src/renderer/src/styles/tokens.css`, with modular plain-CSS partials under `src/renderer/src/styles/{components,player,pages}/`.
 
-| Token | Hex Value | Role & Usage |
-| :--- | :--- | :--- |
-| `--bg` | `#0E0716` | Main viewport background |
-| `--surface` | `#140B20` | Primary app shell & sidebars |
-| `--surface-container-lowest` | `#0A0410` | Deepest recessed regions |
-| `--surface-container-low` | `#13091E` | Inset panels, list backgrounds |
-| `--surface-container` | `#1A0F28` | Standard cards, video tiles |
-| `--surface-container-high` | `#221434` | Hover states, search fields, active tiles |
-| `--surface-container-highest`| `#2C1A42` | Menus, popovers, slider tracks |
-| `--surface-variant` | `#42295E` | Dividers, scrollbar thumbs, switches |
+Default Dark Blue surface hierarchy (override tokens per `[data-theme]`, `[data-tint]`, `[data-accent]`, and `[data-contrast='high']` in `tokens.css`):
+
+| Token | Role & Usage |
+| :--- | :--- |
+| `--bg` | Main viewport background (`#000000` in AMOLED) |
+| `--surface` | Primary app shell & sidebars |
+| `--surface-1` / `--surface-2` / `--surface-3` | Cards, elevated panels, and dialogs |
+| `--surface-container-*` | Expressive container elevation steps |
+| `--surface-variant` | Dividers, scrollbar thumbs, switches |
+| `--z-miniplayer` .. `--z-selection-pill` | Canonical stacking scale (`900`–`1400`) |
 
 ### 1.2 Dual Accent System
 - **Primary Accent (`--primary: #D0BCFF`)**: Expressive Lavender / Lilac with high luminance on dark surfaces, accompanied by `--primary-container: #4F378B` and ambient glow `--primary-glow`.

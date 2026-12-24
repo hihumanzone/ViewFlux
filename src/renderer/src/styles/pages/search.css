@@ -1,0 +1,466 @@
+/* ============================================================
+   ViewFlux Desktop — Material 3 Expressive Page Views & Layouts
+   ============================================================ */
+
+/* Global: no text anywhere in the app should be underlined on hover */
+*:hover,
+*::before,
+*::after {
+  text-decoration: none !important;
+}
+
+/* ---- Page scaffolding ---- */
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  animation: page-in var(--t-slow) var(--ease-out);
+}
+
+:fullscreen .page--fullscreen {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: var(--z-fullscreen);
+  background: var(--media-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.page__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.page__actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+
+.page__actions--grow {
+  flex: 1 0 100%;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: -2px;
+}
+
+.page__title {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  color: var(--on-surface);
+}
+
+.page__subtitle {
+  color: var(--on-surface-variant);
+  font-size: 14.5px;
+  margin: 6px 0 0;
+}
+
+/* ---- Search page & sticky header ---- */
+.content--search,
+.content:has(.page--search) {
+  padding-top: 0 !important;
+}
+
+.page--search {
+  animation: fade-in var(--t-slow) var(--ease-out);
+  gap: 16px;
+}
+
+.search-header {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  margin-left: calc(-1 * var(--content-pad));
+  margin-right: calc(-1 * var(--content-pad));
+  padding: 28px var(--content-pad) 14px;
+  background: var(--bg);
+  border-bottom: 1px solid color-mix(in srgb, var(--outline-variant) 30%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* ---- Search bar (Material 3 Expressive Floating Capsule) ---- */
+.search-bar {
+  position: relative;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  max-width: none;
+}
+
+.search-bar:focus-within,
+.search-bar:has(.suggestions) {
+  z-index: 60;
+}
+
+.search-bar__field {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+  height: 52px;
+  padding: 0 10px 0 20px;
+  border-radius: var(--r-full);
+  background: var(--surface-2);
+  border: 1.5px solid var(--outline-variant);
+  box-shadow: var(--shadow-1);
+  transition: background var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out), box-shadow var(--t-med) var(--ease-out),
+    transform var(--t-fast) var(--ease-spring);
+}
+
+.search-bar__field:focus-within,
+.search-bar__field:has(.suggestions) {
+  background: var(--surface-3);
+  border-color: var(--primary);
+  box-shadow: var(--shadow-2), 0 0 16px -2px var(--primary-glow);
+  transform: translateY(-1px);
+}
+
+.search-bar__lead {
+  flex: none;
+  color: var(--primary);
+}
+
+.search-bar__input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
+  color: var(--on-surface);
+  font: inherit;
+  font-size: 15px;
+  user-select: text;
+}
+
+.search-bar__input:focus,
+.search-bar__input:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+.search-bar__input::placeholder {
+  color: var(--on-surface-variant);
+  opacity: 0.75;
+}
+
+.search-bar__clear {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-full);
+  display: grid;
+  place-items: center;
+  color: var(--on-surface-variant);
+  animation: pill-in 140ms var(--ease-spring) both;
+  transition: background var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out),
+    transform var(--t-fast) var(--ease-spring);
+}
+
+.search-bar__clear[data-state='closing'] {
+  animation: pill-out 130ms var(--ease-emphasized-accel) forwards;
+  pointer-events: none;
+}
+
+.search-bar__clear:hover {
+  background: var(--surface-4);
+  color: var(--on-surface);
+  transform: scale(1.1);
+}
+
+.search-bar--compact {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.search-bar--compact .search-bar__submit {
+  flex: none;
+  width: 52px;
+  height: 52px;
+  padding: 0;
+  border-radius: var(--r-full);
+}
+
+.suggestions {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 0;
+  right: 0;
+  z-index: 40;
+  max-height: min(440px, calc(100vh - 160px));
+  border-radius: var(--r-lg);
+  background: var(--surface-3);
+  border: 1px solid var(--outline-variant);
+  box-shadow: var(--shadow-3);
+  backdrop-filter: blur(24px) saturate(180%);
+  animation: menu-pop var(--t-med) var(--ease-spring) both;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.suggestions[data-state='closing'] {
+  animation: menu-out 150ms var(--ease-emphasized-accel) forwards;
+  pointer-events: none;
+}
+
+.suggestions__content {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: min(440px, calc(100vh - 160px));
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 10px;
+  box-sizing: border-box;
+  scrollbar-gutter: stable;
+}
+
+.suggestions__content::-webkit-scrollbar {
+  width: 6px;
+}
+
+.suggestions__content::-webkit-scrollbar-track {
+  background: transparent;
+  margin: 10px 0;
+}
+
+.suggestions__content::-webkit-scrollbar-thumb {
+  background: var(--surface-variant);
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background-clip: padding-box;
+}
+
+.suggestions__content::-webkit-scrollbar-thumb:hover {
+  background: var(--outline);
+  border: 1px solid transparent;
+  background-clip: padding-box;
+}
+
+.suggestions__item {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  height: 44px;
+  padding: 0 16px;
+  border-radius: var(--r-full);
+  color: var(--on-surface-variant);
+  text-align: left;
+  font-size: 14px;
+  font-weight: 500;
+  transition: background var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out);
+}
+
+.suggestions__item:hover,
+.suggestions__item--active {
+  background: var(--surface-4);
+  color: var(--on-surface);
+}
+
+/* ---- Filter chips row ---- */
+.search-header__filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  animation: search-filter-in var(--t-med) var(--ease-out) both;
+}
+
+.search-header__filter-row[data-state='closing'] {
+  animation: search-filter-out 160ms var(--ease-out) forwards;
+  pointer-events: none;
+}
+
+.search-header__filter-row .filter-chips {
+  flex: 1;
+  min-width: 0;
+}
+
+.filter-chips {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  overflow-x: auto;
+  padding-top: 6px;
+  padding-bottom: 8px;
+  scrollbar-width: none;
+}
+
+.filter-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 40px;
+  padding: 0 20px;
+  border-radius: var(--r-full);
+  background: var(--surface-1);
+  border: 1.5px solid var(--outline-variant);
+  color: var(--on-surface-variant);
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out), border-color var(--t-fast) var(--ease-out),
+    transform var(--t-fast) var(--ease-spring), box-shadow var(--t-fast) var(--ease-out);
+}
+
+.filter-chip:hover {
+  background: var(--surface-2);
+  color: var(--on-surface);
+  border-color: var(--outline);
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-1);
+}
+
+.filter-chip:active {
+  transform: scale(0.95);
+}
+
+.filter-chip--active {
+  background: var(--secondary-container);
+  border-color: var(--secondary-container);
+  color: var(--on-secondary-container);
+  box-shadow: var(--shadow-1);
+}
+
+.filter-chip--active:hover {
+  background: var(--secondary-container);
+  filter: brightness(1.1);
+  color: var(--on-secondary-container);
+}
+
+/* ---- Discovery Section (Material 3 Expressive Topic Pills) ---- */
+.search-empty-content {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  width: 100%;
+}
+
+/* ---- Recent searches ---- */
+.recent {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+  width: 100%;
+  max-width: none;
+}
+
+.recent__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 6px 10px;
+  color: var(--primary);
+}
+
+.recent__title {
+  font-size: 13px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.recent__spacer {
+  flex: 1;
+}
+
+.recent__list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.recent__item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 48px;
+  padding: 0 10px 0 8px;
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+  border: 1px solid color-mix(in srgb, var(--outline-variant) 40%, transparent);
+  transition: background var(--t-fast) var(--ease-out), border-color var(--t-fast) var(--ease-out),
+    transform var(--t-fast) var(--ease-spring);
+}
+
+.recent__item:hover {
+  background: var(--surface-2);
+  border-color: var(--outline-variant);
+  transform: translateX(2px);
+}
+
+.recent__query {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  color: var(--on-surface);
+  font-size: 14.5px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.recent__query svg {
+  color: var(--primary);
+  flex: none;
+}
+
+.recent__at {
+  flex: none;
+  font-size: 12px;
+  color: var(--on-surface-variant);
+  opacity: 0.8;
+  font-weight: 500;
+}
+
+.recent__fill,
+.recent__remove {
+  flex: none;
+  opacity: 0.6;
+  transition: opacity var(--t-fast) var(--ease-out), background var(--t-fast) var(--ease-out);
+}
+
+.recent__item:hover .recent__fill,
+.recent__item:hover .recent__remove,
+.recent__fill:focus-visible,
+.recent__remove:focus-visible {
+  opacity: 1;
+}

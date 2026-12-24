@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import {
   DARK_TINTS,
@@ -199,20 +199,26 @@ test('tokens.css passes WCAG AA across every theme, tint, accent, and contrast m
   assert.equal(failures.length, 0, `WCAG contrast failures:\n${failures.slice(0, 20).join('\n')}`)
 })
 
+function collectCssFiles(dir: string): string[] {
+  const out: string[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) out.push(...collectCssFiles(full))
+    else if (entry.name.endsWith('.css') && entry.name !== 'tokens.css') out.push(full)
+  }
+  return out
+}
+
 test('stylesheets and PoTokenCard contain no stale hardcoded legacy colors', () => {
   const files = [
-    'src/renderer/src/styles/base.css',
-    'src/renderer/src/styles/layout.css',
-    'src/renderer/src/styles/components.css',
-    'src/renderer/src/styles/pages.css',
-    'src/renderer/src/styles/player.css',
-    'src/renderer/src/components/settings/PoTokenCard.tsx'
+    ...collectCssFiles(resolve(process.cwd(), 'src/renderer/src/styles')),
+    resolve(process.cwd(), 'src/renderer/src/components/settings/PoTokenCard.tsx')
   ]
   const banned = ['#0f0d13', '#ff3b30', '#388bfd', 'rgb(14 7 22', '#1e232d', '#64748b', '#22c55e', '#ef4444']
-  for (const rel of files) {
-    const content = readFileSync(resolve(process.cwd(), rel), 'utf8').toLowerCase()
+  for (const file of files) {
+    const content = readFileSync(file, 'utf8').toLowerCase()
     for (const token of banned) {
-      assert.equal(content.includes(token), false, `${rel} still contains hardcoded ${token}`)
+      assert.equal(content.includes(token), false, `${file} still contains hardcoded ${token}`)
     }
   }
 })

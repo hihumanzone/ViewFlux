@@ -10,6 +10,7 @@ import { MasonryGrid } from '../components/MasonryGrid'
 import { ViewModeToggle } from '../components/ViewModeToggle'
 import { useViewMode } from '../lib/useViewMode'
 import { useBrokenImage } from '../lib/useBrokenImage'
+import { activationProps } from '../lib/keyboard'
 import { formatCount, formatDuration, formatRelative, formatVideoPublished } from '../lib/format'
 import { navigate } from '../lib/router'
 import { useFeedback, useHistory, useSettings } from '../state/AppContext'
@@ -91,6 +92,7 @@ export function HistoryPage(): React.JSX.Element {
         <div
           className="resume-banner"
           onClick={() => navigate(`#/watch/${mostRecentInProgress.videoId}`)}
+          {...activationProps(() => navigate(`#/watch/${mostRecentInProgress.videoId}`))}
           title={`Resume ${mostRecentInProgress.title}`}
         >
           {mostRecentInProgress.thumbnail && !resumeThumbBroken ? (
@@ -114,7 +116,14 @@ export function HistoryPage(): React.JSX.Element {
               {mostRecentInProgress.author} · {formatDuration(mostRecentInProgress.position)} of {formatDuration(mostRecentInProgress.duration)}
             </span>
           </div>
-          <button type="button" className="btn btn--filled btn--sm resume-banner__btn">
+          <button
+            type="button"
+            className="btn btn--filled btn--sm resume-banner__btn"
+            onClick={(e) => {
+              e.stopPropagation()
+              navigate(`#/watch/${mostRecentInProgress.videoId}`)
+            }}
+          >
             <Icon name="play" size={16} />
             Resume
           </button>

@@ -20,7 +20,8 @@ import { useFeedback, useHistory, usePlaylists } from '../state/AppContext'
 
 /** A public YouTube playlist opened straight from search, without saving it. */
 export function RemotePlaylistPage({ playlistId }: { playlistId: string }): React.JSX.Element {
-  const { playlist, items, loading, loadingMore, error, loadMore } = useRemotePlaylist(playlistId)
+  const { playlist, items, loading, loadingMore, error, loadMoreError, loadMore, reload } =
+    useRemotePlaylist(playlistId)
   const {
     saveYoutubePlaylist,
     isYoutubePlaylistSaved,
@@ -113,7 +114,16 @@ export function RemotePlaylistPage({ playlistId }: { playlistId: string }): Reac
   if (error) {
     return (
       <div className="page">
-        <EmptyState icon="close" title="Could not load playlist" message={error} />
+        <EmptyState
+          icon="close"
+          title="Could not load playlist"
+          message={error}
+          action={
+            <button type="button" className="btn btn--tonal" onClick={reload}>
+              Try again
+            </button>
+          }
+        />
       </div>
     )
   }
@@ -153,7 +163,12 @@ export function RemotePlaylistPage({ playlistId }: { playlistId: string }): Reac
     <div className="page">
       <header className="ytpl-header">
         {playlist.thumbnail ? (
-          <img className="ytpl-header__thumb" src={playlist.thumbnail} alt="" />
+          <img
+            className="ytpl-header__thumb"
+            src={playlist.thumbnail}
+            alt=""
+            referrerPolicy="no-referrer"
+          />
         ) : (
           <div className="ytpl-header__thumb ytpl-header__thumb--fallback">
             <Icon name="playlist" size={30} />
@@ -266,6 +281,15 @@ export function RemotePlaylistPage({ playlistId }: { playlistId: string }): Reac
           </MasonryGrid>
           {!searchQuery && <div ref={sentinelRef} />}
           {loadingMore && <Loader label="Loading more…" />}
+          {!loadingMore && loadMoreError && (
+            <div className="notice notice--error">
+              <Icon name="close" size={18} />
+              <span>{loadMoreError}</span>
+              <button type="button" className="btn btn--sm btn--text" onClick={loadMore}>
+                Retry
+              </button>
+            </div>
+          )}
         </>
       ) : (
         <>
@@ -302,6 +326,15 @@ export function RemotePlaylistPage({ playlistId }: { playlistId: string }): Reac
           </ul>
           {!searchQuery && <div ref={sentinelRef} />}
           {loadingMore && <Loader label="Loading more…" />}
+          {!loadingMore && loadMoreError && (
+            <div className="notice notice--error">
+              <Icon name="close" size={18} />
+              <span>{loadMoreError}</span>
+              <button type="button" className="btn btn--sm btn--text" onClick={loadMore}>
+                Retry
+              </button>
+            </div>
+          )}
         </>
       )}
     </div>

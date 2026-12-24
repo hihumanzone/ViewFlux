@@ -49,6 +49,8 @@ export function SearchPage({
   const [loading, setLoading] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
+  const [searchNonce, setSearchNonce] = useState(0)
 
   const sentinelRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -104,6 +106,15 @@ export function SearchPage({
     return () => window.removeEventListener('viewflux:focus-search', focus)
   }, [])
 
+  useEffect(() => {
+    return () => {
+      if (suggTimer.current) {
+        window.clearTimeout(suggTimer.current)
+        suggTimer.current = null
+      }
+    }
+  }, [])
+
   // Run the search (and remember it in search history).
   useEffect(() => {
     cancelSuggestions()
@@ -125,6 +136,7 @@ export function SearchPage({
     if (settings.saveSearchHistory) void recordSearch(q)
     setLoading(true)
     setError(null)
+    setLoadMoreError(null)
     setResults([])
     setContinuation(null)
     scrollPageToTop('auto')
@@ -141,12 +153,13 @@ export function SearchPage({
       .finally(() => {
         if (requestRef.current === id) setLoading(false)
       })
-  }, [query, filter, settings.saveSearchHistory, recordSearch, cancelSuggestions])
+  }, [query, filter, searchNonce, settings.saveSearchHistory, recordSearch, cancelSuggestions])
 
   const loadMore = useCallback(async () => {
     if (!continuation || loadingMore) return
     const id = requestRef.current
     setLoadingMore(true)
+    setLoadMoreError(null)
     try {
       const page = await window.api.searchMore(continuation)
       if (requestRef.current !== id) return
@@ -157,8 +170,10 @@ export function SearchPage({
         return [...prev, ...page.items.filter((item) => !seen.has(keyOf(item)))]
       })
       setContinuation(page.continuation)
-    } catch {
-      if (requestRef.current === id) setContinuation(null)
+    } catch (err: unknown) {
+      if (requestRef.current === id) {
+        setLoadMoreError(err instanceof Error ? err.message : 'Failed to load more results')
+      }
     } finally {
       if (requestRef.current === id) setLoadingMore(false)
     }
@@ -519,7 +534,20 @@ export function SearchPage({
       {loading && <Loader label="Searching…" />}
 
       {!loading && error && (
-        <EmptyState icon="close" title="Search failed" message={error} />
+        <EmptyState
+          icon="close"
+          title="Search failed"
+          message={error}
+          action={
+            <button
+              type="button"
+              className="btn btn--tonal"
+              onClick={() => setSearchNonce((n) => n + 1)}
+            >
+              Try again
+            </button>
+          }
+        />
       )}
 
       {!loading && !query.trim() && !error && (
@@ -607,6 +635,15 @@ export function SearchPage({
           )}
           <div ref={sentinelRef} />
           {loadingMore && <Loader />}
+          {!loadingMore && loadMoreError && (
+            <div className="notice notice--error">
+              <Icon name="close" size={18} />
+              <span>{loadMoreError}</span>
+              <button type="button" className="btn btn--sm btn--text" onClick={() => void loadMore()}>
+                Retry
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

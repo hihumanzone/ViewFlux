@@ -16,7 +16,6 @@ import {
 import { toPlaylistVideo } from '../lib/map'
 import { useAsync } from '../lib/useAsync'
 import { useChannelAvatar } from '../lib/useChannelAvatar'
-import { readStoredWithLegacy, writeStored } from '../lib/storage'
 import {
   getPlaylistSession,
   getPlaylistShuffledIds,
@@ -35,42 +34,11 @@ import {
   type SponsorSegment,
   type VideoDetails
 } from '../../../shared/types'
+import { useMiniPlayerBounds } from './watch/useMiniPlayerBounds'
+import { useQueuePanelResize } from './watch/useQueuePanelResize'
 
 const REMOTE_PREFIX = 'yt:'
 const NO_SEGMENTS: SponsorSegment[] = []
-
-interface MiniBounds {
-  x: number
-  y: number
-  width: number
-}
-
-let memoryMiniBounds: MiniBounds | null = null
-try {
-  const saved =
-    typeof localStorage !== 'undefined' ? localStorage.getItem('viewflux.miniplayer-bounds') : null
-  if (saved) {
-    const parsed = JSON.parse(saved)
-    if (
-      typeof parsed?.x === 'number' &&
-      typeof parsed?.y === 'number' &&
-      typeof parsed?.width === 'number'
-    ) {
-      memoryMiniBounds = parsed
-    }
-  }
-} catch {
-  // ignore
-}
-
-function saveMiniBounds(bounds: MiniBounds): void {
-  memoryMiniBounds = bounds
-  try {
-    localStorage.setItem('viewflux.miniplayer-bounds', JSON.stringify(bounds))
-  } catch {
-    // ignore
-  }
-}
 
 export function WatchPage({
   videoId,
@@ -91,11 +59,14 @@ export function WatchPage({
   onExpand?: () => void
   onAdvanceVideo?: (nextVideoId: string) => void
 }): React.JSX.Element | null {
-  const { settings, saveSettings } = useSettings()
+  const { settings, updateSettings } = useSettings()
   const { playlists } = usePlaylists()
   const { refreshHistory, updateHistoryPosition } = useHistoryActions()
   const { toast } = useFeedback()
   const playerRef = useRef<PlayerHandle>(null)
+  const miniElRef = useRef<HTMLDivElement>(null)
+  const watchContainerRef = useRef<HTMLDivElement>(null)
+  const queueAsideRef = useRef<HTMLElement>(null)
 
   useEffect(() => {
     getPlaylistSession(listId)
@@ -137,9 +108,7 @@ export function WatchPage({
     setData: setResume
   } = useAsync<number>(
     async () => {
-      if (initialSeek != null && initialSeek > 0) {
-        return initialSeek
-      }
+      if (initialSeek != null && initialSeek > 0) return initialSeek
       const history = await window.api.getHistory()
       const entry = history.find((e) => e.videoId === videoId)
       if (!entry) return 0
@@ -168,355 +137,26 @@ export function WatchPage({
   }, [initialSeek, ready, details?.isLive])
 
   useEffect(() => {
-    if (miniClosing) {
-      playerRef.current?.pause()
-    }
+    if (miniClosing) playerRef.current?.pause()
   }, [miniClosing])
 
   const [addVideo, setAddVideo] = useState<ReturnType<typeof toPlaylistVideo> | null>(null)
   const addDialogPresence = usePresenceValue(addVideo, 200)
-  const [queueCollapsed, setQueueCollapsed] = useState(
-    () => readStoredWithLegacy('viewflux.queue', 'libretube.queue') === 'collapsed'
-  )
-  const toggleQueue = useCallback((): void => {
-    setQueueCollapsed((prev) => {
-      const next = !prev
-      writeStored('viewflux.queue', next ? 'collapsed' : 'expanded')
-      return next
-    })
-  }, [])
 
-  // Miniplayer draggable & resizable bounds state (listener mounts once when mini)
-  const [miniBounds, setMiniBounds] = useState<MiniBounds | null>(() => memoryMiniBounds)
-  const miniBoundsRef = useRef<MiniBounds | null>(miniBounds)
-  miniBoundsRef.current = miniBounds
-  const miniElRef = useRef<HTMLDivElement>(null)
-  const watchContainerRef = useRef<HTMLDivElement>(null)
+  const {
+    miniBounds,
+    dragMovedRef,
+    handleMiniHeaderPointerDown,
+    handleMiniResizePointerDown
+  } = useMiniPlayerBounds(isMini, miniElRef)
 
-  const [queueWidth, setQueueWidth] = useState<number>(() => {
-    const stored = readStoredWithLegacy('viewflux.queue-w', 'libretube.queue-w')
-    const val = stored ? parseInt(stored, 10) : 380
-    return Number.isFinite(val) ? Math.max(220, Math.min(560, val)) : 380
-  })
-
-  useEffect(() => {
-    if (!isMini) return
-    const clampPosition = (): void => {
-      const current = miniBoundsRef.current
-      if (!current) return
-      const width = current.width || 380
-      const height = width * (9 / 16)
-      const margin = 16
-      const minTop = 44
-      const maxLeft = Math.max(margin, window.innerWidth - width - margin)
-      const maxTop = Math.max(minTop, window.innerHeight - height - margin)
-
-      const clamped: MiniBounds = {
-        x: Math.min(Math.max(margin, current.x), maxLeft),
-        y: Math.min(Math.max(minTop, current.y), maxTop),
-        width: Math.min(current.width, window.innerWidth - margin * 2)
-      }
-      setMiniBounds(clamped)
-      saveMiniBounds(clamped)
-    }
-
-    window.addEventListener('resize', clampPosition)
-    window.addEventListener('orientationchange', clampPosition)
-    return () => {
-      window.removeEventListener('resize', clampPosition)
-      window.removeEventListener('orientationchange', clampPosition)
-    }
-  }, [isMini])
-
-  const dragMovedRef = useRef(false)
-
-  const handleMiniHeaderPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return
-    const el = miniElRef.current
-    if (!el) return
-
-    const rect = el.getBoundingClientRect()
-    const startX = e.clientX
-    const startY = e.clientY
-    const startLeft = rect.left
-    const startTop = rect.top
-    const width = rect.width
-    const height = rect.height
-    dragMovedRef.current = false
-    let rafId = 0
-    let latestBounds: MiniBounds | null = null
-
-    const handlePointerMove = (moveEv: PointerEvent): void => {
-      const dx = moveEv.clientX - startX
-      const dy = moveEv.clientY - startY
-      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
-        dragMovedRef.current = true
-      }
-      const margin = 16
-      const minTop = 44
-      const maxLeft = Math.max(margin, window.innerWidth - width - margin)
-      const maxTop = Math.max(minTop, window.innerHeight - height - margin)
-
-      latestBounds = {
-        x: Math.min(Math.max(margin, startLeft + dx), maxLeft),
-        y: Math.min(Math.max(minTop, startTop + dy), maxTop),
-        width
-      }
-      if (!rafId) {
-        rafId = requestAnimationFrame(() => {
-          rafId = 0
-          if (latestBounds) setMiniBounds(latestBounds)
-        })
-      }
-    }
-
-    const handlePointerUp = (): void => {
-      if (rafId) cancelAnimationFrame(rafId)
-      window.removeEventListener('pointermove', handlePointerMove)
-      window.removeEventListener('pointerup', handlePointerUp)
-      window.removeEventListener('pointercancel', handlePointerUp)
-      if (latestBounds) {
-        setMiniBounds(latestBounds)
-        saveMiniBounds(latestBounds)
-      }
-      ;(document.activeElement as HTMLElement)?.blur()
-    }
-
-    window.addEventListener('pointermove', handlePointerMove)
-    window.addEventListener('pointerup', handlePointerUp)
-    window.addEventListener('pointercancel', handlePointerUp)
-  }, [])
-
-  const handleMiniResizePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return
-    e.stopPropagation()
-    const el = miniElRef.current
-    if (!el) return
-
-    const rect = el.getBoundingClientRect()
-    const startX = e.clientX
-    const startWidth = rect.width
-    const startRight = rect.right
-    const startBottom = rect.bottom
-    let rafId = 0
-    let latestBounds: MiniBounds | null = null
-
-    const handlePointerMove = (moveEv: PointerEvent): void => {
-      const dx = moveEv.clientX - startX
-      const minW = 280
-      const maxW = Math.min(window.innerWidth - 32, 860)
-      const targetW = Math.max(minW, Math.min(maxW, startWidth - dx))
-      const targetH = targetW * (9 / 16)
-
-      let newLeft = startRight - targetW
-      let newTop = startBottom - targetH
-      if (newLeft < 16) newLeft = 16
-      if (newTop < 44) newTop = 44
-
-      latestBounds = { x: newLeft, y: newTop, width: targetW }
-      if (!rafId) {
-        rafId = requestAnimationFrame(() => {
-          rafId = 0
-          if (latestBounds) setMiniBounds(latestBounds)
-        })
-      }
-    }
-
-    const handlePointerUp = (): void => {
-      if (rafId) cancelAnimationFrame(rafId)
-      window.removeEventListener('pointermove', handlePointerMove)
-      window.removeEventListener('pointerup', handlePointerUp)
-      window.removeEventListener('pointercancel', handlePointerUp)
-      if (latestBounds) {
-        setMiniBounds(latestBounds)
-        saveMiniBounds(latestBounds)
-      }
-      ;(document.activeElement as HTMLElement)?.blur()
-    }
-
-    window.addEventListener('pointermove', handlePointerMove)
-    window.addEventListener('pointerup', handlePointerUp)
-    window.addEventListener('pointercancel', handlePointerUp)
-  }, [])
-
-  const queueAsideRef = useRef<HTMLElement>(null)
-  const activeQueueDragRef = useRef<{
-    collapsed: boolean
-    width: number
-    resizingActive: boolean
-  } | null>(null)
-
-  const handleQueueResizePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return
-    e.preventDefault()
-
-    const aside = queueAsideRef.current
-    const watchEl = watchContainerRef.current
-    if (!aside || !watchEl) return
-
-    const resizerEl = e.currentTarget
-    try {
-      resizerEl.setPointerCapture?.(e.pointerId)
-    } catch {
-      // ignore
-    }
-
-    const asideRect = aside.getBoundingClientRect()
-    const asideRight = asideRect.right
-
-    let isCollapsed = queueCollapsed
-    let currentWidth = queueWidth
-    let renderedWidth = isCollapsed ? 0 : asideRect.width || queueWidth
-    let chasingReopen = false
-    let rafId = 0
-    let lastFrameTime = 0
-
-    activeQueueDragRef.current = {
-      collapsed: isCollapsed,
-      width: renderedWidth,
-      resizingActive: !isCollapsed
-    }
-
-    document.documentElement.dataset.resizing = 'true'
-    watchEl.classList.add('watch--resizing')
-    watchEl.classList.add('watch--resizing-active')
-
-    const minW = 220
-    const collapseThreshold = 200
-
-    const stopLoop = (): void => {
-      if (rafId) {
-        cancelAnimationFrame(rafId)
-        rafId = 0
-      }
-      chasingReopen = false
-    }
-
-    const applyExpandedWidth = (width: number): void => {
-      const container = watchContainerRef.current
-      const asideEl = queueAsideRef.current
-      const rounded = Math.round(width * 10) / 10
-      activeQueueDragRef.current = {
-        collapsed: false,
-        width: rounded,
-        resizingActive: true
-      }
-      if (!container) return
-      container.style.setProperty('--queue-w', `${rounded}px`)
-      container.classList.add('watch--resizing-active')
-      container.classList.remove('watch--queue-collapsed')
-      container.classList.add('watch--has-queue')
-      asideEl?.classList.remove('watch__side--collapsed')
-    }
-
-    const applyCollapsed = (): void => {
-      const container = watchContainerRef.current
-      const asideEl = queueAsideRef.current
-      activeQueueDragRef.current = {
-        collapsed: true,
-        width: currentWidth,
-        resizingActive: false
-      }
-      if (!container) return
-      container.classList.remove('watch--resizing-active')
-      container.classList.add('watch--queue-collapsed')
-      container.classList.remove('watch--has-queue')
-      asideEl?.classList.add('watch__side--collapsed')
-    }
-
-    const stepLoop = (now: number): void => {
-      rafId = 0
-      if (isCollapsed) return
-
-      if (chasingReopen) {
-        const dt = Math.min(48, Math.max(4, now - (lastFrameTime || now - 16)))
-        lastFrameTime = now
-        // Frame-rate independent chase toward live cursor target with zero CSS transition conflict.
-        const alpha = 1 - Math.exp(-dt / 42)
-        renderedWidth += (currentWidth - renderedWidth) * alpha
-        if (Math.abs(currentWidth - renderedWidth) <= 0.75) {
-          renderedWidth = currentWidth
-          chasingReopen = false
-        }
-        applyExpandedWidth(renderedWidth)
-        if (chasingReopen) {
-          rafId = requestAnimationFrame(stepLoop)
-        }
-      } else {
-        renderedWidth = currentWidth
-        applyExpandedWidth(currentWidth)
-      }
-    }
-
-    const scheduleFrame = (): void => {
-      if (!rafId) {
-        rafId = requestAnimationFrame(stepLoop)
-      }
-    }
-
-    const handlePointerMove = (moveEv: PointerEvent): void => {
-      const rawWidth = asideRight - moveEv.clientX
-      const maxW = Math.min(560, Math.max(minW, window.innerWidth - 380))
-
-      if (rawWidth < collapseThreshold) {
-        if (!isCollapsed) {
-          isCollapsed = true
-          stopLoop()
-          applyCollapsed()
-        }
-      } else {
-        const targetW = Math.max(minW, Math.min(maxW, rawWidth))
-        currentWidth = targetW
-
-        if (isCollapsed) {
-          const asideEl = queueAsideRef.current
-          const liveW = asideEl ? asideEl.getBoundingClientRect().width : 0
-          renderedWidth = Number.isFinite(liveW) && liveW > 0 ? liveW : 0
-          isCollapsed = false
-          chasingReopen = true
-          lastFrameTime = performance.now()
-          applyExpandedWidth(renderedWidth)
-          scheduleFrame()
-        } else {
-          scheduleFrame()
-        }
-      }
-    }
-
-    const handlePointerUp = (upEv: PointerEvent): void => {
-      stopLoop()
-      activeQueueDragRef.current = null
-
-      try {
-        if (resizerEl.hasPointerCapture?.(upEv.pointerId)) {
-          resizerEl.releasePointerCapture?.(upEv.pointerId)
-        }
-      } catch {
-        // ignore
-      }
-
-      delete document.documentElement.dataset.resizing
-      watchContainerRef.current?.classList.remove('watch--resizing')
-      watchContainerRef.current?.classList.remove('watch--resizing-active')
-
-      window.removeEventListener('pointermove', handlePointerMove)
-      window.removeEventListener('pointerup', handlePointerUp)
-      window.removeEventListener('pointercancel', handlePointerUp)
-
-      setQueueCollapsed(isCollapsed)
-      writeStored('viewflux.queue', isCollapsed ? 'collapsed' : 'expanded')
-
-      if (!isCollapsed) {
-        setQueueWidth(currentWidth)
-        writeStored('viewflux.queue-w', String(currentWidth))
-        watchContainerRef.current?.style.setProperty('--queue-w', `${currentWidth}px`)
-      }
-    }
-
-    window.addEventListener('pointermove', handlePointerMove)
-    window.addEventListener('pointerup', handlePointerUp)
-    window.addEventListener('pointercancel', handlePointerUp)
-  }, [queueCollapsed, queueWidth])
+  const {
+    queueCollapsed,
+    queueWidth,
+    activeQueueDragRef,
+    toggleQueue,
+    handleQueueResizePointerDown
+  } = useQueuePanelResize(watchContainerRef, queueAsideRef)
 
   const handleExpand = useCallback(() => {
     if (dragMovedRef.current) {
@@ -524,15 +164,13 @@ export function WatchPage({
       return
     }
     onExpand?.()
-  }, [onExpand])
+  }, [dragMovedRef, onExpand])
 
   useEffect(() => {
     const dur = details?.duration
-    if (!dur || dur <= 0) return
+    if (!dur || dur <= 0 || details?.isLive) return
     if (initialSeek != null && initialSeek > 0) {
-      if (initialSeek >= dur - 1) {
-        setResume(0)
-      }
+      if (initialSeek >= dur - 1) setResume(0)
       return
     }
     setResume((prev) => {
@@ -540,13 +178,11 @@ export function WatchPage({
       if (position >= dur - 5 || position / dur >= 0.95) return 0
       return position
     })
-  }, [details?.duration, initialSeek, setResume])
+  }, [details?.duration, details?.isLive, initialSeek, setResume])
 
-  // Channel avatar via batched microtask cache (no duplicate getChannel IPC)
   const avatarChannelId = details && !details.authorThumbnail ? details.authorId : null
   const authorAvatar = useChannelAvatar(avatarChannelId, details?.authorThumbnail)
 
-  // Track active playback position so late history/avatar saves cannot clobber progress
   const latestPositionRef = useRef(0)
   const recordedVideoRef = useRef<string | null>(null)
   useEffect(() => {
@@ -556,31 +192,34 @@ export function WatchPage({
   useEffect(() => {
     if (!details || !ready || !settings.saveWatchHistory) return
     if (recordedVideoRef.current === details.videoId && !authorAvatar) return
-    const pos = Math.max(resume, latestPositionRef.current)
+    const pos = details.isLive ? 0 : Math.max(resume, latestPositionRef.current)
     recordedVideoRef.current = details.videoId
     void (async () => {
-      await window.api.addHistory({
-        videoId: details.videoId,
-        title: details.title,
-        author: details.author,
-        thumbnail: details.thumbnails[0]?.url ?? '',
-        duration: details.duration || null,
-        position: pos,
-        watchedAt: Date.now(),
-        authorId: details.authorId,
-        authorAvatar,
-        viewCount: details.viewCount,
-        published: details.relativeDate || details.publishDate,
-        publishTimestamp: details.publishTimestamp,
-        isPremiere: details.isPremiere,
-        isStreamed: details.isStreamed,
-        isLive: details.isLive
-      })
-      await refreshHistory()
+      try {
+        await window.api.addHistory({
+          videoId: details.videoId,
+          title: details.title,
+          author: details.author,
+          thumbnail: details.thumbnails[0]?.url ?? '',
+          duration: details.duration || null,
+          position: pos,
+          watchedAt: Date.now(),
+          authorId: details.authorId,
+          authorAvatar,
+          viewCount: details.viewCount,
+          published: details.relativeDate || details.publishDate,
+          publishTimestamp: details.publishTimestamp,
+          isPremiere: details.isPremiere,
+          isStreamed: details.isStreamed,
+          isLive: details.isLive
+        })
+        await refreshHistory()
+      } catch (err) {
+        console.warn('[watch] failed to record watch history', err)
+      }
     })()
   }, [details, ready, resume, authorAvatar, refreshHistory, settings.saveWatchHistory])
 
-  // ---- Queue: local playlist or YouTube playlist + optional Shuffle ----
   const remoteListId = listId?.startsWith(REMOTE_PREFIX) ? listId.slice(REMOTE_PREFIX.length) : null
   const localListId = listId && remoteListId === null ? listId : null
   const localQueue = useMemo(() => {
@@ -649,10 +288,7 @@ export function WatchPage({
       setPlaylistShuffledIds(listId, null)
       setShuffledOrder(null)
     } else {
-      const order = shuffleIds(
-        baseQueue.items.map((v) => v.videoId),
-        videoId
-      )
+      const order = shuffleIds(baseQueue.items.map((v) => v.videoId), videoId)
       setPlaylistShuffledIds(listId, order)
       setShuffledOrder(order)
     }
@@ -679,11 +315,8 @@ export function WatchPage({
   const navigateQueueTarget = useCallback(
     (targetId: string) => {
       if (!queue) return
-      if (isMini && onAdvanceVideo) {
-        onAdvanceVideo(targetId)
-      } else {
-        navigate(`#/watch/${targetId}?list=${queue.id}`)
-      }
+      if (isMini && onAdvanceVideo) onAdvanceVideo(targetId)
+      else navigate(`#/watch/${targetId}?list=${queue.id}`)
     },
     [queue, isMini, onAdvanceVideo]
   )
@@ -710,13 +343,13 @@ export function WatchPage({
 
   const onTimeUpdate = useCallback(
     (position: number, duration: number) => {
-      if (!settings.saveWatchHistory) return
+      if (!settings.saveWatchHistory || isLive) return
       const isCompleted = duration > 0 && (position >= duration - 5 || position / duration >= 0.95)
       const recorded = isCompleted ? 0 : position
       latestPositionRef.current = recorded
       updateHistoryPosition(videoId, recorded, duration)
     },
-    [videoId, settings.saveWatchHistory, updateHistoryPosition]
+    [videoId, isLive, settings.saveWatchHistory, updateHistoryPosition]
   )
 
   const onSkipped = useCallback(
@@ -757,13 +390,13 @@ export function WatchPage({
       hasPrevious: queueIndex > 0,
       hasNext: queueIndex >= 0 && queueIndex < queue.items.length - 1,
       onPrevious: () => {
-        if (queue && queueIndex > 0) {
+        if (queueIndex > 0) {
           const prev = queue.items[queueIndex - 1]
           if (prev) navigateQueueTarget(prev.videoId)
         }
       },
       onNext: () => {
-        if (queue && queueIndex >= 0 && queueIndex < queue.items.length - 1) {
+        if (queueIndex >= 0 && queueIndex < queue.items.length - 1) {
           const next = queue.items[queueIndex + 1]
           if (next) navigateQueueTarget(next.videoId)
         }
@@ -771,22 +404,20 @@ export function WatchPage({
     }
   }, [queue, queueIndex, navigateQueueTarget])
 
-  const updateSettings = useCallback(
+  const patchSettings = useCallback(
     (patch: Partial<Settings>) => {
-      void saveSettings({ ...settings, ...patch })
+      void updateSettings(patch)
     },
-    [settings, saveSettings]
+    [updateSettings]
   )
 
   useEffect(() => {
     const aside = queueAsideRef.current
     if (!aside) return
-
     const handleWheel = (event: WheelEvent): void => {
       if (event.deltaY === 0) return
       const list = aside.querySelector<HTMLElement>('.queue')
       if (!list) return
-
       if (event.target !== list && !list.contains(event.target as Node)) {
         const max = list.scrollHeight - list.clientHeight
         const next = Math.min(max, Math.max(0, list.scrollTop + event.deltaY))
@@ -796,7 +427,6 @@ export function WatchPage({
         }
       }
     }
-
     aside.addEventListener('wheel', handleWheel, { passive: false })
     return () => aside.removeEventListener('wheel', handleWheel)
   }, [queue, queueCollapsed])
@@ -821,14 +451,10 @@ export function WatchPage({
   )
 
   useEffect(() => {
-    if (isMini && isUnavailable) {
-      onClose?.()
-    }
+    if (isMini && isUnavailable) onClose?.()
   }, [isMini, isUnavailable, onClose])
 
-  if (isMini && isUnavailable) {
-    return null
-  }
+  if (isMini && isUnavailable) return null
 
   if (loading) {
     if (isMini) {
@@ -838,10 +464,7 @@ export function WatchPage({
             <div className="watch__player watch__player--mini" data-state={miniClosing ? 'closing' : 'open'}>
               <div className="miniplayer__loading">
                 {onClose && (
-                  <div
-                    className="miniplayer__actions"
-                    style={{ position: 'absolute', top: 8, right: 8, zIndex: 10 }}
-                  >
+                  <div className="miniplayer__actions" style={{ position: 'absolute', top: 8, right: 8, zIndex: 10 }}>
                     <button
                       type="button"
                       className="miniplayer__action-btn miniplayer__action-btn--close"
@@ -862,9 +485,7 @@ export function WatchPage({
       )
     }
     return (
-      <div
-        className={`page${typeof document !== 'undefined' && document.fullscreenElement ? ' page--fullscreen' : ''}`}
-      >
+      <div className={`page${typeof document !== 'undefined' && document.fullscreenElement ? ' page--fullscreen' : ''}`}>
         <Loader label="Loading video…" />
       </div>
     )
@@ -877,10 +498,7 @@ export function WatchPage({
           <div className="watch__main watch__main--mini">
             <div className="watch__player watch__player--mini" data-state={miniClosing ? 'closing' : 'open'}>
               <div className="miniplayer__error">
-                <div
-                  className="miniplayer__actions"
-                  style={{ position: 'absolute', top: 8, right: 8, zIndex: 10 }}
-                >
+                <div className="miniplayer__actions" style={{ position: 'absolute', top: 8, right: 8, zIndex: 10 }}>
                   {onExpand && (
                     <button
                       type="button"
@@ -919,11 +537,7 @@ export function WatchPage({
     }
     return (
       <div className="page">
-        <EmptyState
-          icon="close"
-          title="Could not load video"
-          message={error ?? 'Unknown error'}
-        />
+        <EmptyState icon="close" title="Could not load video" message={error ?? 'Unknown error'} />
       </div>
     )
   }
@@ -1000,9 +614,9 @@ export function WatchPage({
               defaultLoop={settings.loopByDefault}
               defaultAudioLanguage={details.defaultAudioLanguage ?? null}
               playlistNavigation={playlistNavigation}
-              onPitchChange={(value) => updateSettings({ preservePitch: value })}
-              onSkipSilenceChange={(value) => updateSettings({ skipSilence: value })}
-              onSubtitleStyleChange={(subtitleStyle) => updateSettings({ subtitleStyle })}
+              onPitchChange={(value) => patchSettings({ preservePitch: value })}
+              onSkipSilenceChange={(value) => patchSettings({ skipSilence: value })}
+              onSubtitleStyleChange={(subtitleStyle) => patchSettings({ subtitleStyle })}
               onSpeedChange={(speed) => {
                 if (listId) setPlaylistSpeed(listId, speed)
               }}
@@ -1029,10 +643,7 @@ export function WatchPage({
             />
           ) : isMini ? (
             <div className="miniplayer__error">
-              <div
-                className="miniplayer__actions"
-                style={{ position: 'absolute', top: 8, right: 8, zIndex: 10 }}
-              >
+              <div className="miniplayer__actions" style={{ position: 'absolute', top: 8, right: 8, zIndex: 10 }}>
                 {handleExpand && (
                   <button
                     type="button"
@@ -1076,11 +687,7 @@ export function WatchPage({
                 <p>{details.reason ?? 'It may be private, region-locked or age-restricted.'}</p>
               </div>
               <div className="player__error-actions">
-                <button
-                  type="button"
-                  className="btn btn--tonal btn--sm"
-                  onClick={() => navigate('#/')}
-                >
+                <button type="button" className="btn btn--tonal btn--sm" onClick={() => navigate('#/')}>
                   <Icon name="back" size={16} />
                   Back to home
                 </button>
@@ -1088,7 +695,7 @@ export function WatchPage({
                   <button
                     type="button"
                     className="btn btn--tonal btn--sm"
-                    onClick={() => navigate(`#/channel/${details.authorId}`)}
+                    onClick={() => navigate(`#/channel/${encodeURIComponent(details.authorId!)}`)}
                   >
                     <Icon name="person" size={16} />
                     Visit {details.author}
@@ -1131,7 +738,7 @@ export function WatchPage({
           shuffled={Boolean(shuffledOrder)}
           queueAsideRef={queueAsideRef}
           activeQueueItemRef={activeQueueItemRef}
-          onToggleAutoplay={() => updateSettings({ autoplayPlaylists: !settings.autoplayPlaylists })}
+          onToggleAutoplay={() => patchSettings({ autoplayPlaylists: !settings.autoplayPlaylists })}
           onToggleShuffle={toggleQueueShuffle}
           onToggleCollapse={toggleQueue}
           onResizePointerDown={handleQueueResizePointerDown}

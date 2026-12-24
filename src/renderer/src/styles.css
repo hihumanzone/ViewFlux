@@ -1,12 +1,34 @@
 /* ============================================================
    ViewFlux Desktop — Material 3 Expressive Design System
-   Modular Master Stylesheet
+   Modular Master Stylesheet (Plain CSS)
    ============================================================ */
 
 @import './styles/tokens.css';
 @import './styles/base.css';
 @import './styles/animations.css';
 @import './styles/layout.css';
-@import './styles/components.css';
-@import './styles/player.css';
-@import './styles/pages.css';
+
+@import './styles/components/controls.css';
+@import './styles/components/slider.css';
+@import './styles/components/chips-and-switches.css';
+@import './styles/components/cards.css';
+@import './styles/components/states-and-dialogs.css';
+@import './styles/components/menus.css';
+@import './styles/components/misc.css';
+
+@import './styles/player/shell.css';
+@import './styles/player/seek.css';
+@import './styles/player/osd-and-errors.css';
+@import './styles/player/sheets.css';
+@import './styles/player/subtitles.css';
+@import './styles/player/miniplayer.css';
+@import './styles/player/debug.css';
+
+@import './styles/pages/search.css';
+@import './styles/pages/watch.css';
+@import './styles/pages/channel.css';
+@import './styles/pages/library.css';
+@import './styles/pages/saved-channels.css';
+@import './styles/pages/settings.css';
+@import './styles/pages/responsive.css';
+@import './styles/pages/theme-customizer.css';
