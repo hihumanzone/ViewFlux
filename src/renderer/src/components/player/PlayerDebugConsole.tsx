@@ -99,24 +99,24 @@ export function PlayerDebugConsole({
     }
   }
 
-  const getSubsystemColor = (subsystem: LogSubsystem): string => {
+  const getSubsystemClass = (subsystem: LogSubsystem): string => {
     switch (subsystem) {
       case 'SHAKA':
-        return '#38bdf8' // sky-400
+        return 'player__debug-subsystem--shaka'
       case 'PROXY':
-        return '#a855f7' // purple-500
+        return 'player__debug-subsystem--proxy'
       case 'MANIFEST':
-        return '#ec4899' // pink-500
+        return 'player__debug-subsystem--manifest'
       case 'WATCHDOG':
-        return '#f97316' // orange-500
+        return 'player__debug-subsystem--watchdog'
       case 'MEDIA':
-        return '#10b981' // emerald-500
+        return 'player__debug-subsystem--media'
       case 'RECOVERY':
-        return '#eab308' // yellow-500
+        return 'player__debug-subsystem--recovery'
       case 'POTOKEN':
-        return '#06b6d4' // cyan-500
+        return 'player__debug-subsystem--potoken'
       default:
-        return '#94a3b8'
+        return ''
     }
   }
 
@@ -273,8 +273,7 @@ export function PlayerDebugConsole({
                     {entry.level.toUpperCase()}
                   </span>
                   <span
-                    className="player__debug-subsystem"
-                    style={{ color: getSubsystemColor(entry.subsystem) }}
+                    className={`player__debug-subsystem ${getSubsystemClass(entry.subsystem)}`}
                   >
                     [{entry.subsystem}]
                   </span>

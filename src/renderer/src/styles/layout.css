@@ -219,7 +219,7 @@
   color: var(--on-primary);
   font-size: 16px;
   font-weight: 800;
-  box-shadow: 0 0 16px 2px var(--primary-glow), 0 2px 8px rgb(0 0 0 / 0.25);
+  box-shadow: 0 0 16px 2px var(--primary-glow), var(--shadow-1);
   flex: none;
   transition: transform var(--t-fast) var(--ease-spring),
     box-shadow var(--t-fast) var(--ease-out);
@@ -227,7 +227,7 @@
 
 .sidebar__brand:hover .sidebar__logo {
   transform: scale(1.08) rotate(3deg);
-  box-shadow: 0 0 24px 3px var(--primary-glow), 0 4px 12px rgb(0 0 0 / 0.35);
+  box-shadow: 0 0 24px 3px var(--primary-glow), var(--shadow-2);
 }
 
 .sidebar__brand-text {
@@ -314,7 +314,7 @@ html.keyboard-nav .nav-item:focus-visible {
   background: var(--secondary-container);
   color: var(--on-secondary-container);
   font-weight: 700;
-  box-shadow: 0 2px 8px -2px rgb(0 0 0 / 0.4);
+  box-shadow: var(--shadow-1);
 }
 
 .nav-item--active:hover {

@@ -318,6 +318,16 @@ export interface RemotePlaylist {
   continuation: string | null
 }
 
+import {
+  DEFAULT_ACCENT,
+  DEFAULT_CUSTOM_ACCENT,
+  DEFAULT_DARK_TINT,
+  DEFAULT_THEME,
+  THEME_ACCENTS,
+  type DarkTintId,
+  type ThemeId
+} from './theme'
+
 export type ReduceMotionSetting = 'system' | 'on' | 'off'
 
 export interface Settings {
@@ -336,8 +346,16 @@ export interface Settings {
   preservePitch: boolean
   /** Auto-skip silent parts (experimental). */
   skipSilence: boolean
-  /** UI accent color id. */
+  /** Base surface theme ('dark' = Dark Blue by default). */
+  theme: ThemeId
+  /** Background tint applied on dark themes (default 'blue'). */
+  darkTint: DarkTintId
+  /** UI accent color id (built-in id or 'custom'). */
   accent: string
+  /** Custom accent hex used when `accent === 'custom'`. */
+  customAccent: string
+  /** Boosts borders and muted text contrast across every theme. */
+  highContrast: boolean
   /**
    * UI motion behavior:
    * - 'system': Follow operating system preference (prefers-reduced-motion)
@@ -398,16 +416,8 @@ export interface AppData {
   windowMaximized?: boolean
 }
 
-export const ACCENTS: { id: string; label: string; color: string }[] = [
-  { id: 'purple', label: 'Purple', color: '#d0bcff' },
-  { id: 'coral', label: 'Coral', color: '#ffa39e' },
-  { id: 'blue', label: 'Blue', color: '#a8c8ff' },
-  { id: 'teal', label: 'Teal', color: '#7ad0d0' },
-  { id: 'green', label: 'Green', color: '#a6d37f' },
-  { id: 'amber', label: 'Amber', color: '#f5c26b' },
-  { id: 'pink', label: 'Pink', color: '#ffb1c8' },
-  { id: 'red', label: 'Red', color: '#ffb4ab' }
-]
+export const ACCENTS: { id: string; label: string; color: string; lightColor: string }[] =
+  THEME_ACCENTS.map((a) => ({ ...a }))
 
 export const SPONSOR_CATEGORIES: { id: string; label: string }[] = [
   { id: 'sponsor', label: 'Sponsor' },
@@ -467,7 +477,11 @@ export const DEFAULT_SETTINGS: Settings = {
   subtitleStyle: DEFAULT_SUBTITLE_STYLE,
   preservePitch: true,
   skipSilence: false,
-  accent: 'purple',
+  theme: DEFAULT_THEME,
+  darkTint: DEFAULT_DARK_TINT,
+  accent: DEFAULT_ACCENT,
+  customAccent: DEFAULT_CUSTOM_ACCENT,
+  highContrast: false,
   reduceMotion: 'system',
   respectSystemMotion: true,
   autoplayPlaylists: true,
@@ -590,6 +604,7 @@ export interface AppApi {
   windowClose?: () => Promise<void>
   isWindowMaximized?: () => Promise<boolean>
   onWindowMaximizedChange?: (callback: (maximized: boolean) => void) => () => void
+  setWindowTheme?: (theme: ThemeId, darkTint: DarkTintId) => Promise<void>
   onPlayerDebugLog?: (callback: (entry: PlaybackLogEntry) => void) => () => void
 
   getPoTokenStatus(): Promise<PoTokenStatus>

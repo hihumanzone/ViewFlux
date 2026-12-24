@@ -2,7 +2,10 @@ import { createRoot } from 'react-dom/client'
 import { AppProvider } from './state/AppContext'
 import { App } from './App'
 import { ErrorBoundary } from './components/ErrorBoundary'
+import { applyBootTheme } from './lib/themeDom'
 import './styles.css'
+
+applyBootTheme()
 
 const container = document.getElementById('root')
 if (!container) throw new Error('Root container #root not found')

@@ -15,6 +15,13 @@ import {
   DEFAULT_SETTINGS
 } from '../shared/types'
 import { normalizeSubtitleStyle } from '../shared/subtitles'
+import {
+  DEFAULT_CUSTOM_ACCENT,
+  normalizeAccentId,
+  normalizeDarkTintId,
+  normalizeHexColor,
+  normalizeThemeId
+} from '../shared/theme'
 
 /**
  * Bumped whenever the on-disk shape changes in a way that needs a migration.
@@ -68,6 +75,11 @@ function withSettingDefaults(raw: Partial<Settings> | undefined): Settings {
   return {
     ...DEFAULT_SETTINGS,
     ...(raw ?? {}),
+    theme: normalizeThemeId(raw?.theme),
+    darkTint: normalizeDarkTintId(raw?.darkTint),
+    accent: normalizeAccentId(raw?.accent),
+    customAccent: normalizeHexColor(raw?.customAccent, DEFAULT_CUSTOM_ACCENT),
+    highContrast: typeof raw?.highContrast === 'boolean' ? raw.highContrast : DEFAULT_SETTINGS.highContrast,
     reduceMotion,
     respectSystemMotion: reduceMotion === 'system',
     poTokenMode,

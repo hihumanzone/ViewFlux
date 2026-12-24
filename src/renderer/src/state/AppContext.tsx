@@ -22,6 +22,12 @@ import {
   type Settings,
   type UpdaterStatus
 } from '../../../shared/types'
+import type { ResolvedThemeId } from '../../../shared/theme'
+import {
+  applyThemeToDocument,
+  getSystemPrefersDark,
+  saveThemeBootSnapshot
+} from '../lib/themeDom'
 import { Dialog } from '../components/Dialog'
 import { isReducedMotionActive, usePresenceValue } from '../lib/usePresence'
 
@@ -50,6 +56,8 @@ export interface FeedbackContextValue {
 
 export interface SettingsContextValue {
   settings: Settings
+  resolvedTheme: ResolvedThemeId
+  systemPrefersDark: boolean
   isReducedMotion: boolean
   systemPrefersReducedMotion: boolean
   saveSettings: (settings: Settings) => Promise<void>
@@ -261,9 +269,49 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
     document.documentElement.dataset.reducedMotion = isReducedMotion ? 'true' : 'false'
   }, [isReducedMotion])
 
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(getSystemPrefersDark)
+
   useEffect(() => {
-    document.documentElement.dataset.accent = settings.accent
-  }, [settings.accent])
+    if (typeof window === 'undefined' || !window.matchMedia) return
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const onChange = (e: MediaQueryListEvent): void => {
+      setSystemPrefersDark(e.matches)
+    }
+    if (mq.addEventListener) {
+      mq.addEventListener('change', onChange)
+      return () => mq.removeEventListener('change', onChange)
+    }
+    mq.addListener(onChange)
+    return () => mq.removeListener(onChange)
+  }, [])
+
+  const resolvedTheme = useMemo<ResolvedThemeId>(
+    () => (settings.theme === 'system' ? (systemPrefersDark ? 'dark' : 'light') : settings.theme),
+    [settings.theme, systemPrefersDark]
+  )
+
+  useEffect(() => {
+    const snapshot = {
+      theme: settings.theme,
+      darkTint: settings.darkTint,
+      accent: settings.accent,
+      customAccent: settings.customAccent,
+      highContrast: settings.highContrast
+    }
+    applyThemeToDocument(snapshot, systemPrefersDark)
+    if (loaded) {
+      saveThemeBootSnapshot(snapshot)
+      void window.api.setWindowTheme?.(snapshot.theme, snapshot.darkTint)
+    }
+  }, [
+    settings.theme,
+    settings.darkTint,
+    settings.accent,
+    settings.customAccent,
+    settings.highContrast,
+    systemPrefersDark,
+    loaded
+  ])
 
   const saveSettings = useCallback(async (next: Settings) => {
     const saved = await window.api.saveSettings(next)
@@ -616,8 +664,15 @@ export function AppProvider({ children }: { children: ReactNode }): React.JSX.El
   )
 
   const settingsValue = useMemo<SettingsContextValue>(
-    () => ({ settings, isReducedMotion, systemPrefersReducedMotion, saveSettings }),
-    [settings, isReducedMotion, systemPrefersReducedMotion, saveSettings]
+    () => ({
+      settings,
+      resolvedTheme,
+      systemPrefersDark,
+      isReducedMotion,
+      systemPrefersReducedMotion,
+      saveSettings
+    }),
+    [settings, resolvedTheme, systemPrefersDark, isReducedMotion, systemPrefersReducedMotion, saveSettings]
   )
 
   const playlistsValue = useMemo<PlaylistsContextValue>(

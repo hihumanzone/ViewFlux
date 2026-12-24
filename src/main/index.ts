@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, shell, session, Menu } from 'electron'
+import { app, BrowserWindow, ipcMain, nativeTheme, shell, session, Menu } from 'electron'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -12,6 +12,13 @@ import { YOUTUBE_REQUEST_GLOBALS } from './http'
 import { initAutoUpdater } from './updater'
 import { emitPlayerDebugLog, setDebugLoggerWindow } from './debugLogger'
 import { poTokenService } from './youtube/pot'
+import {
+  getWindowThemeColors,
+  normalizeDarkTintId,
+  normalizeThemeId,
+  type DarkTintId,
+  type ThemeId
+} from '../shared/theme'
 import type {
   ChannelSort,
   HistoryEntry,
@@ -101,8 +108,39 @@ function setupAppMenu(): void {
   }
 }
 
+function applyNativeWindowTheme(theme: ThemeId, darkTint: DarkTintId): void {
+  const colors = getWindowThemeColors(theme, darkTint, nativeTheme.shouldUseDarkColors)
+  if (nativeTheme.themeSource !== colors.themeSource) {
+    nativeTheme.themeSource = colors.themeSource
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  try {
+    mainWindow.setBackgroundColor(colors.backgroundColor)
+  } catch {
+    /* ignore */
+  }
+  if (process.platform === 'win32' && typeof mainWindow.setTitleBarOverlay === 'function') {
+    try {
+      mainWindow.setTitleBarOverlay({
+        color: colors.overlayColor,
+        symbolColor: colors.symbolColor,
+        height: 43
+      })
+    } catch {
+      /* ignore when WCO is unavailable */
+    }
+  }
+}
+
 function createWindow(): void {
   const isMac = process.platform === 'darwin'
+  const currentSettings = store.getSettings()
+  const themeColors = getWindowThemeColors(
+    currentSettings.theme,
+    currentSettings.darkTint,
+    nativeTheme.shouldUseDarkColors
+  )
+  nativeTheme.themeSource = themeColors.themeSource
 
   mainWindow = new BrowserWindow({
     title: 'ViewFlux',
@@ -111,7 +149,7 @@ function createWindow(): void {
     minWidth: 960,
     minHeight: 600,
     show: false,
-    backgroundColor: '#090b10',
+    backgroundColor: themeColors.backgroundColor,
     autoHideMenuBar: !isMac,
     icon: getAppIcon(),
     ...(isMac
@@ -123,8 +161,8 @@ function createWindow(): void {
         ? {
             titleBarStyle: 'hidden' as const,
             titleBarOverlay: {
-              color: 'rgba(0, 0, 0, 0)',
-              symbolColor: '#c0cad8',
+              color: themeColors.overlayColor,
+              symbolColor: themeColors.symbolColor,
               height: 43
             }
           }
@@ -269,6 +307,9 @@ function registerIpc(): void {
   ipcMain.handle('window:is-maximized', () => {
     return mainWindow?.isMaximized() ?? false
   })
+  ipcMain.handle('window:set-theme', (_e, theme: ThemeId, darkTint: DarkTintId) => {
+    applyNativeWindowTheme(normalizeThemeId(theme), normalizeDarkTintId(darkTint))
+  })
 
   ipcMain.handle('search', (_e, query: string, filter: SearchFilter) =>
     youtube.search(query, filter)
@@ -314,6 +355,9 @@ function registerIpc(): void {
   ipcMain.handle('settings:save', (_e, settings: Settings) => {
     const prev = store.getSettings()
     const saved = store.saveSettings(settings)
+    if (prev.theme !== saved.theme || prev.darkTint !== saved.darkTint) {
+      applyNativeWindowTheme(saved.theme, saved.darkTint)
+    }
     const poTokenChanged =
       prev.poTokenMode !== saved.poTokenMode ||
       prev.externalPoTokenUrl !== saved.externalPoTokenUrl ||
@@ -536,6 +580,13 @@ app.whenReady().then(async () => {
   registerIpc()
   cleanupUpdater = initAutoUpdater()
   createWindow()
+
+  nativeTheme.on('updated', () => {
+    const s = store.getSettings()
+    if (s.theme === 'system') {
+      applyNativeWindowTheme(s.theme, s.darkTint)
+    }
+  })
 
   app.on('activate', () => {
     if (!mainWindow || mainWindow.isDestroyed()) createWindow()

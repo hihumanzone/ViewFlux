@@ -220,46 +220,17 @@ export function PoTokenCard({
         </>
       </Collapsible>
 
-      <div
-        className="setting setting--column"
-        style={{
-          background: 'var(--surface-1)',
-          borderRadius: 'var(--r-md)',
-          marginTop: '8px',
-          padding: '16px'
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            width: '100%'
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span style={{ fontSize: '13px', fontWeight: 700, color: 'var(--on-surface)' }}>
-              Runtime Status:
-            </span>
+      <div className="setting setting--column pot-card">
+        <div className="pot-card__header">
+          <div className="pot-card__title-group">
+            <span className="pot-card__title">Runtime Status:</span>
             <span
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                padding: '2px 8px',
-                borderRadius: 'var(--r-full)',
-                fontSize: '11px',
-                fontWeight: 700,
-                textTransform: 'uppercase',
-                background: potStatus?.healthy
-                  ? 'color-mix(in srgb, #22c55e 20%, transparent)'
-                  : 'color-mix(in srgb, #f59e0b 20%, transparent)',
-                color: potStatus?.healthy ? '#22c55e' : '#f59e0b'
-              }}
+              className={`pot-status-pill${potStatus?.healthy ? ' pot-status-pill--healthy' : ' pot-status-pill--standby'}`}
             >
               {potStatus?.healthy ? 'Healthy & Active' : 'Standby / Fallback'}
             </span>
           </div>
-          <div style={{ display: 'flex', gap: '8px' }}>
+          <div className="pot-card__actions">
             <button
               type="button"
               className="btn btn--tonal btn--sm"
@@ -281,53 +252,35 @@ export function PoTokenCard({
           </div>
         </div>
 
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
-            gap: '12px',
-            marginTop: '6px',
-            fontSize: '12px',
-            color: 'var(--on-surface-variant)'
-          }}
-        >
+        <div className="pot-card__stats">
           <div>
-            <span style={{ display: 'block', opacity: 0.7 }}>Active Provider</span>
-            <strong style={{ color: 'var(--on-surface)', fontSize: '14px' }}>
+            <span className="pot-card__stat-label">Active Provider</span>
+            <strong className="pot-card__stat-value">
               {potStatus?.activeProvider ?? 'None'}
             </strong>
           </div>
           <div>
-            <span style={{ display: 'block', opacity: 0.7 }}>Tokens Minted</span>
-            <strong style={{ color: 'var(--on-surface)', fontSize: '14px' }}>
+            <span className="pot-card__stat-label">Tokens Minted</span>
+            <strong className="pot-card__stat-value">
               {potStatus?.mintedCount ?? 0}
             </strong>
           </div>
           <div>
-            <span style={{ display: 'block', opacity: 0.7 }}>Integrity Token</span>
-            <strong style={{ color: 'var(--on-surface)', fontSize: '14px' }}>
+            <span className="pot-card__stat-label">Integrity Token</span>
+            <strong className="pot-card__stat-value">
               {potStatus?.hasIntegrityToken ? 'Acquired' : 'Pending'}
             </strong>
           </div>
           <div>
-            <span style={{ display: 'block', opacity: 0.7 }}>Token TTL Expiry</span>
-            <strong style={{ color: 'var(--on-surface)', fontSize: '14px' }}>
+            <span className="pot-card__stat-label">Token TTL Expiry</span>
+            <strong className="pot-card__stat-value">
               {potStatus?.expiresAt ? new Date(potStatus.expiresAt).toLocaleTimeString() : 'N/A'}
             </strong>
           </div>
         </div>
 
         {potStatus?.lastError && (
-          <div
-            style={{
-              marginTop: '8px',
-              padding: '6px 10px',
-              borderRadius: 'var(--r-sm)',
-              background: 'color-mix(in srgb, #ef4444 15%, transparent)',
-              color: '#ef4444',
-              fontSize: '12px'
-            }}
-          >
+          <div className="pot-card__banner pot-card__banner--error" role="alert">
             {potStatus.lastError}
           </div>
         )}
@@ -335,28 +288,15 @@ export function PoTokenCard({
         <Collapsible open={Boolean(potTestResult)} durationMs={220}>
           {displayedTestResult && (
             <div
-              style={{
-                marginTop: '8px',
-                padding: '8px 12px',
-                borderRadius: 'var(--r-sm)',
-                background: displayedTestResult.success
-                  ? 'color-mix(in srgb, #22c55e 15%, transparent)'
-                  : 'color-mix(in srgb, #ef4444 15%, transparent)',
-                color: displayedTestResult.success ? '#22c55e' : '#ef4444',
-                fontSize: '12px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '8px',
-                flexWrap: 'wrap'
-              }}
+              className={`pot-card__banner pot-card__banner--result${displayedTestResult.success ? ' pot-card__banner--success' : ' pot-card__banner--error'}`}
+              role="status"
+              aria-live="polite"
             >
-              <span style={{ wordBreak: 'break-all' }}>{displayedTestResult.message}</span>
+              <span className="pot-card__result-text">{displayedTestResult.message}</span>
               {displayedTestResult.token && (
                 <button
                   type="button"
-                  className="btn btn--tonal btn--sm"
-                  style={{ height: '26px', fontSize: '11px', padding: '0 8px' }}
+                  className="btn btn--tonal btn--sm pot-card__copy-btn"
                   onClick={() => void handleCopyToken(displayedTestResult.token!)}
                 >
                   <Icon name={tokenCopied ? 'check' : 'copy'} size={14} />
