@@ -16,9 +16,11 @@ export const PlayerOsd = memo(function PlayerOsd({
     osd ? 'entering' : 'hidden'
   )
   const exitTimerRef = useRef<number | null>(null)
+  const statusRef = useRef(status)
+  statusRef.current = status
 
   useEffect(() => {
-    if (exitTimerRef.current) {
+    if (exitTimerRef.current !== null) {
       window.clearTimeout(exitTimerRef.current)
       exitTimerRef.current = null
     }
@@ -26,38 +28,30 @@ export const PlayerOsd = memo(function PlayerOsd({
     if (osd) {
       setActiveOsd(osd)
       setStatus((prev) => (prev === 'hidden' || prev === 'exiting' ? 'entering' : prev))
-    } else {
-      setStatus((prev) => {
-        if (prev === 'hidden') return 'hidden'
-        // Fallback safety timeout if onAnimationEnd does not fire
-        exitTimerRef.current = window.setTimeout(() => {
-          setStatus('hidden')
-          setActiveOsd(null)
-        }, 220)
-        return 'exiting'
-      })
+    } else if (statusRef.current !== 'hidden') {
+      setStatus('exiting')
+      exitTimerRef.current = window.setTimeout(() => {
+        exitTimerRef.current = null
+        setStatus('hidden')
+        setActiveOsd(null)
+      }, 220)
     }
   }, [osd])
 
   useEffect(() => {
     return () => {
-      if (exitTimerRef.current) {
-        window.clearTimeout(exitTimerRef.current)
-      }
+      if (exitTimerRef.current !== null) window.clearTimeout(exitTimerRef.current)
     }
   }, [])
 
-  if (status === 'hidden' || !activeOsd) {
-    return null
-  }
+  if (status === 'hidden' || !activeOsd) return null
 
   const handleAnimationEnd = (e: React.AnimationEvent<HTMLDivElement>): void => {
     if (e.target !== e.currentTarget) return
-
     if (status === 'entering') {
       setStatus('idle')
     } else if (status === 'exiting') {
-      if (exitTimerRef.current) {
+      if (exitTimerRef.current !== null) {
         window.clearTimeout(exitTimerRef.current)
         exitTimerRef.current = null
       }
@@ -77,7 +71,7 @@ export const PlayerOsd = memo(function PlayerOsd({
     <div
       className={`player__osd${isMini ? ' player__osd--mini' : ''} ${animClass}`.trim()}
       role="status"
-      aria-live="assertive"
+      aria-live="polite"
       onAnimationEnd={handleAnimationEnd}
     >
       {activeOsd.icon && (
@@ -89,4 +83,3 @@ export const PlayerOsd = memo(function PlayerOsd({
     </div>
   )
 })
-

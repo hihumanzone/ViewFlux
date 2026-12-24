@@ -39,18 +39,13 @@ const STATE_NOISY = 0;       // Audio active / speech playing. Gain = 1.0.
 const STATE_FADING_OUT = 1;  // Silence confirmed (> 180ms). Fading 1.0 -> 0.0 over 25ms padding.
 const STATE_SILENT = 2;      // Sustained silence. Gain = 0.0, video fast-forwarding.
 
-/** Smooth S-curve (raised cosine) fade out from 1.0 down to 0.0. */
-function fadeOutGain(pos, len) {
-  if (pos <= 0) return 1.0;
-  if (pos >= len) return 0.0;
-  return 0.5 * (1 + Math.cos((Math.PI * pos) / len));
-}
-
-/** Smooth S-curve (raised cosine) fade in from 0.0 up to 1.0. */
-function fadeInGain(pos, len) {
-  if (pos <= 0) return 0.0;
-  if (pos >= len) return 1.0;
-  return 0.5 * (1 - Math.cos((Math.PI * pos) / len));
+function buildCosineLut(len, fadeIn) {
+  const lut = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    const t = len > 1 ? i / len : 1;
+    lut[i] = fadeIn ? 0.5 * (1 - Math.cos(Math.PI * t)) : 0.5 * (1 + Math.cos(Math.PI * t));
+  }
+  return lut;
 }
 
 class SilenceSkippingProcessor extends AudioWorkletProcessor {
@@ -66,6 +61,9 @@ class SilenceSkippingProcessor extends AudioWorkletProcessor {
     this.paddingBeforeFrames = Math.max(1, Math.round(sr * PADDING_BEFORE_SECONDS));
     this.paddingAfterFrames = Math.max(1, Math.round(sr * PADDING_AFTER_SECONDS));
     this.delayFrames = Math.max(1, Math.round(sr * LOOKAHEAD_SECONDS));
+    // Precompute raised-cosine fade tables so process() avoids Math.cos() inside the audio quantum.
+    this.fadeInLut = buildCosineLut(this.paddingBeforeFrames, true);
+    this.fadeOutLut = buildCosineLut(this.paddingAfterFrames, false);
 
     // Ring buffer capacity (power of 2 >= delayFrames + 2048)
     this.bufferCapacity = 16384;
@@ -198,21 +196,19 @@ class SilenceSkippingProcessor extends AudioWorkletProcessor {
         const src = c < input.length ? input[c] : input[0];
         let rawSample = src[i];
 
-        // Slew-rate de-clicker: clamp instantaneous unphysical sample steps (> 0.45)
-        // caused by Chromium resampler resets or stream buffer splices
+        // Softer slew-rate de-clicker (0.85/sample) preserves loud music transients
+        // while still clamping extreme full-scale digital step pops.
         const prev = this.prevInputSamples[c];
         const delta = rawSample - prev;
-        if (delta > 0.45) {
-          rawSample = prev + 0.45;
-        } else if (delta < -0.45) {
-          rawSample = prev - 0.45;
+        if (delta > 0.85) {
+          rawSample = prev + 0.85;
+        } else if (delta < -0.85) {
+          rawSample = prev - 0.85;
         }
         this.prevInputSamples[c] = rawSample;
 
-        // Store into delay line ring buffer
         ringBuffers[c][this.writePos] = rawSample;
 
-        // DC-blocking highpass filter (cutoff ~35Hz) to remove DC bias & microphone thumps
         const filtered = rawSample - this.dcPrevIn[c] + 0.995 * this.dcPrevOut[c];
         this.dcPrevIn[c] = rawSample;
         this.dcPrevOut[c] = filtered;
@@ -222,14 +218,15 @@ class SilenceSkippingProcessor extends AudioWorkletProcessor {
         sampleSumSq += filtered * filtered;
       }
 
-      // Energy envelope follower (fast attack ~2ms, smooth release ~20ms)
-      const sampleRms = Math.sqrt(sampleSumSq / channels);
-      const instantEnergy = Math.max(samplePeak, sampleRms * 1.5);
-      if (instantEnergy > this.energyEnvelope) {
-        this.energyEnvelope = this.energyEnvelope * 0.8 + instantEnergy * 0.2;
-      } else {
-        this.energyEnvelope = this.energyEnvelope * 0.998 + instantEnergy * 0.002;
-      }
+      // Compare squared energy to avoid per-sample Math.sqrt on the audio thread.
+      const rmsSq = sampleSumSq / channels;
+      const peakSq = samplePeak * samplePeak;
+      const instantEnergySq = Math.max(peakSq, rmsSq * 2.25);
+      const envSq = this.energyEnvelope * this.energyEnvelope;
+      const nextEnvSq = instantEnergySq > envSq
+        ? envSq * 0.64 + instantEnergySq * 0.36
+        : envSq * 0.996 + instantEnergySq * 0.004;
+      this.energyEnvelope = nextEnvSq > 0 ? Math.sqrt(nextEnvSq) : 0;
 
       // Adaptive noise floor: slowly tracks the quietest background room levels
       // between -48 dBFS (0.004) and -26 dBFS (0.050)
@@ -275,34 +272,31 @@ class SilenceSkippingProcessor extends AudioWorkletProcessor {
           for (let k = 0; k < restoreLen; k++) {
             const idx = (this.writePos - restoreLen + k + bufferCapacity) & bufferMask;
             const currentGain = gainRingBuffer[idx];
-            gainRingBuffer[idx] = currentGain + (1.0 - currentGain) * fadeInGain(k, restoreLen);
+            const lutIdx = Math.min(
+              this.fadeInLut.length - 1,
+              Math.floor((k / Math.max(1, restoreLen)) * this.fadeInLut.length)
+            );
+            gainRingBuffer[idx] = currentGain + (1.0 - currentGain) * this.fadeInLut[lutIdx];
           }
           gainRingBuffer[this.writePos] = 1.0;
         } else {
           this.fadePos++;
-          gainRingBuffer[this.writePos] = fadeOutGain(this.fadePos, paddingAfterFrames);
+          gainRingBuffer[this.writePos] =
+            this.fadePos >= paddingAfterFrames ? 0.0 : this.fadeOutLut[this.fadePos];
           if (this.fadePos >= paddingAfterFrames) {
-            // Fade-out complete: gate closed, enter sustained silence & fast-forward
             this.state = STATE_SILENT;
             this.setBoosting(true);
           }
         }
       } else if (this.state === STATE_SILENT) {
         if (isSpeech) {
-          // SPEECH ONSET DETECTED!
-          // 1. Immediately signal main thread to restore 1.0x normal playback rate.
-          //    The 70 ms lookahead delay provides 40 ms of lead time for main thread IPC
-          //    and Chromium's WSOLA resampler to settle back to 1.0x BEFORE speech exits the buffer.
           this.setBoosting(false);
           this.state = STATE_NOISY;
           this.silenceFrames = 0;
 
-          // 2. Retroactively apply smooth cosine S-curve fade-in over the 30 ms pre-speech
-          //    padding window in gainRingBuffer preceding this speech onset.
-          //    This preserves 100% of speech attacks, breaths, and soft consonants with zero volume jumps!
           for (let k = 0; k < paddingBeforeFrames; k++) {
             const idx = (this.writePos - paddingBeforeFrames + k + bufferCapacity) & bufferMask;
-            gainRingBuffer[idx] = fadeInGain(k, paddingBeforeFrames);
+            gainRingBuffer[idx] = this.fadeInLut[k];
           }
           gainRingBuffer[this.writePos] = 1.0;
         } else {

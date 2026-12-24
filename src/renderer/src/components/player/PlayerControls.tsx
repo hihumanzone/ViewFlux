@@ -10,9 +10,7 @@ export interface PlayerControlsProps {
   volume: number
   displayTime: number
   duration: number
-  /** Live stream: `duration` is 0 and the clock is replaced by a LIVE badge. */
   isLive: boolean
-  /** Seconds between the playhead and the live edge. */
   behindLive: number
   hasChapters: boolean
   currentChapter: Chapter | null
@@ -34,13 +32,6 @@ export interface PlayerControlsProps {
   onGoToLive: () => void
 }
 
-/**
- * Normal live streaming latency naturally fluctuates between ~2s and ~6s as chunks
- * buffer and download. We apply hysteresis with an enter/exit threshold so the
- * UI never flickers or oscillates between "Live" and "Behind live":
- * - Drop out of live only when falling more than 8 seconds behind.
- * - Recover to live once within 4.5 seconds (or immediately upon clicking "Go Live").
- */
 const LIVE_BEHIND_THRESHOLD = 8
 const LIVE_RECOVER_THRESHOLD = 4.5
 
@@ -90,15 +81,24 @@ export const PlayerControls = memo(function PlayerControls({
     onGoToLive()
   }, [onGoToLive])
 
+  const settingsHints = [
+    sleepTimerActive ? 'Sleep timer active' : null,
+    !isLive && skipSilence ? 'Skip silence active' : null,
+    !isLive && loop ? 'Loop active' : null
+  ].filter(Boolean)
+  const settingsTitle =
+    settingsHints.length > 0
+      ? `Playback settings (${settingsHints.join(', ')})`
+      : 'Playback settings'
+
   return (
     <div className="player__controls">
-      {/* Playlist navigation: Previous */}
       {playlistNavigation && (
         <button
           type="button"
           className="icon-btn player__btn--tonal"
           aria-label="Previous video"
-          title="Previous video"
+          title="Previous video (Shift+P)"
           disabled={!playlistNavigation.hasPrevious}
           onClick={playlistNavigation.onPrevious}
         >
@@ -106,23 +106,22 @@ export const PlayerControls = memo(function PlayerControls({
         </button>
       )}
 
-      {/* Play/Pause */}
       <button
         type="button"
         className="icon-btn player__btn--hero"
         aria-label={playing ? 'Pause' : 'Play'}
+        title={playing ? 'Pause (Space)' : 'Play (Space)'}
         onClick={onTogglePlay}
       >
         <Icon name={playing ? 'pause' : 'play'} size={24} />
       </button>
 
-      {/* Playlist navigation: Next */}
       {playlistNavigation && (
         <button
           type="button"
           className="icon-btn player__btn--tonal"
           aria-label="Next video"
-          title="Next video"
+          title="Next video (Shift+N)"
           disabled={!playlistNavigation.hasNext}
           onClick={playlistNavigation.onNext}
         >
@@ -130,16 +129,16 @@ export const PlayerControls = memo(function PlayerControls({
         </button>
       )}
 
-      {/* Volume group */}
       <div className="player__volume">
         <button
+          type="button"
           className="icon-btn player__btn--tonal"
           aria-label={muted ? 'Unmute' : 'Mute'}
+          title={muted ? 'Unmute (M)' : 'Mute (M)'}
           onClick={onToggleMute}
         >
           <Icon name={muted || volume === 0 ? 'volumeOff' : 'volume'} size={22} />
         </button>
-        {/* Collapsing happens on this wrapper rather than on the slider itself */}
         <div className="player__volume-slider">
           <Slider
             size="sm"
@@ -164,35 +163,28 @@ export const PlayerControls = memo(function PlayerControls({
         </div>
       </div>
 
-      {/* Time display — a live stream has no total, so show the edge offset */}
       {isLive ? (
         <>
-          <span
-            className={`player__live-pill${isBehind ? ' player__live-pill--behind' : ''}`}
-            title={isBehind ? 'Behind live — click to jump to live edge' : 'Playing at the live edge'}
-            onClick={isBehind ? handleGoToLive : undefined}
-            role={isBehind ? 'button' : undefined}
-            tabIndex={isBehind ? 0 : undefined}
-            onKeyDown={
-              isBehind
-                ? (e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      handleGoToLive()
-                    }
-                  }
-                : undefined
-            }
-            style={isBehind ? { cursor: 'pointer' } : undefined}
-          >
-            LIVE
-          </span>
+          {isBehind ? (
+            <button
+              type="button"
+              className="player__live-pill player__live-pill--behind"
+              title="Behind live — click to jump to live edge"
+              onClick={handleGoToLive}
+            >
+              LIVE
+            </button>
+          ) : (
+            <span className="player__live-pill" title="Playing at the live edge">
+              LIVE
+            </span>
+          )}
           {isBehind && (
             <button
               type="button"
               className="player__go-live"
               onClick={handleGoToLive}
-              title="Jump to the live edge"
+              title="Jump to the live edge (End)"
             >
               {behindLive >= 60
                 ? `${fmt(Math.round(behindLive))} behind`
@@ -208,7 +200,6 @@ export const PlayerControls = memo(function PlayerControls({
         </span>
       )}
 
-      {/* Current chapter pill — clickable to open interactive chapter menu */}
       {hasChapters && currentChapter && (
         <button
           type="button"
@@ -227,14 +218,13 @@ export const PlayerControls = memo(function PlayerControls({
 
       <div className="player__spacer" />
 
-      {/* Right controls cluster */}
       <div className="player__controls-right">
-        {/* Captions button (collapsible on compact) */}
         {textTracks.length > 0 && (
           <button
+            type="button"
             className={`icon-btn player__btn--tonal player__btn--secondary${textVisible ? ' icon-btn--active' : ''}`}
-            aria-label="Subtitles"
-            title="Subtitles"
+            aria-label={textVisible ? 'Subtitles (on)' : 'Subtitles (off)'}
+            title="Subtitles (C)"
             aria-haspopup="menu"
             aria-expanded={activeMenu === 'captions'}
             onClick={(event) => onToggleMenu('captions', event.currentTarget)}
@@ -243,11 +233,11 @@ export const PlayerControls = memo(function PlayerControls({
           </button>
         )}
 
-        {/* Playback settings button */}
         <button
-          className={`icon-btn player__btn--tonal${(!isLive && (skipSilence || loop)) || sleepTimerActive ? ' icon-btn--active' : ''}`}
-          aria-label="Playback settings"
-          title={sleepTimerActive ? 'Playback settings (Sleep timer active)' : loop ? 'Playback settings (Loop active)' : 'Playback settings'}
+          type="button"
+          className={`icon-btn player__btn--tonal${settingsHints.length > 0 ? ' icon-btn--active' : ''}`}
+          aria-label={settingsTitle}
+          title={settingsTitle}
           aria-haspopup="menu"
           aria-expanded={activeMenu === 'settings'}
           onClick={(event) => onToggleMenu('settings', event.currentTarget)}
@@ -255,9 +245,9 @@ export const PlayerControls = memo(function PlayerControls({
           <Icon name="tune" size={22} />
         </button>
 
-        {/* Audio track button (collapsible on compact) */}
         {audioTracks.length > 0 && (
           <button
+            type="button"
             className="icon-btn player__btn--tonal player__btn--secondary"
             aria-label="Audio track"
             title="Audio track"
@@ -269,8 +259,8 @@ export const PlayerControls = memo(function PlayerControls({
           </button>
         )}
 
-        {/* Quality button (collapsible on compact) */}
         <button
+          type="button"
           className="icon-btn player__btn--tonal player__btn--secondary"
           aria-label="Quality"
           title="Quality"
@@ -281,18 +271,18 @@ export const PlayerControls = memo(function PlayerControls({
           <Icon name="hd" size={22} />
         </button>
 
-        {/* PiP button (collapsible on compact) */}
         <button
+          type="button"
           className="icon-btn player__btn--tonal player__btn--secondary"
           aria-label="Picture in picture"
-          title="Picture in picture"
+          title="Picture in picture (I)"
           onClick={onTogglePip}
         >
           <Icon name="pip" size={22} />
         </button>
 
-        {/* Overflow button (revealed only on compact layouts) */}
         <button
+          type="button"
           className="icon-btn player__btn--tonal player__btn--more"
           aria-label="More options"
           title="More options"
@@ -303,11 +293,11 @@ export const PlayerControls = memo(function PlayerControls({
           <Icon name="more" size={22} />
         </button>
 
-        {/* Fullscreen button */}
         <button
+          type="button"
           className="icon-btn player__btn--tonal"
           aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-          title={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+          title={fullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
           onClick={onToggleFullscreen}
         >
           <Icon name={fullscreen ? 'fullscreenExit' : 'fullscreen'} size={22} />

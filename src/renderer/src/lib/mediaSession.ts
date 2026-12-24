@@ -30,6 +30,7 @@ export interface MediaSessionInfo {
   playing: boolean
   position: number
   duration: number
+  playbackRate?: number
   /** When false the OS session is torn down entirely. */
   active: boolean
 }
@@ -103,9 +104,11 @@ export function useMediaSession(info: MediaSessionInfo, handlers: MediaSessionHa
   const handlersRef = useRef(handlers)
   handlersRef.current = handlers
 
-  const { title, artist, album, artwork, playing, position, duration, active } = info
+  const { title, artist, album, artwork, playing, position, duration, playbackRate = 1, active } = info
+  const hasStop = Boolean(handlers.stop)
+  const hasPrev = Boolean(handlers.previous)
+  const hasNext = Boolean(handlers.next)
 
-  // ---- Metadata -------------------------------------------------------------
   useEffect(() => {
     if (!supports()) return
     if (!active) {
@@ -118,20 +121,18 @@ export function useMediaSession(info: MediaSessionInfo, handlers: MediaSessionHa
         title: title || 'Unknown video',
         artist: artist || '',
         album: album || '',
-        artwork: artwork ? [{ src: artwork, sizes: '16x9', type: 'image/jpeg' }] : []
+        artwork: artwork ? [{ src: artwork, sizes: 'any' }] : []
       })
     } catch {
       navigator.mediaSession.metadata = null
     }
   }, [active, title, artist, album, artwork])
 
-  // ---- Playback state -------------------------------------------------------
   useEffect(() => {
     if (!supports()) return
     navigator.mediaSession.playbackState = active ? (playing ? 'playing' : 'paused') : 'none'
   }, [active, playing])
 
-  // ---- Action handlers ------------------------------------------------------
   useEffect(() => {
     if (!supports()) return
     if (!active) {
@@ -140,10 +141,7 @@ export function useMediaSession(info: MediaSessionInfo, handlers: MediaSessionHa
     }
     setAction('play', noArgs(() => handlersRef.current.play()))
     setAction('pause', noArgs(() => handlersRef.current.pause()))
-    setAction(
-      'stop',
-      handlersRef.current.stop ? noArgs(() => handlersRef.current.stop?.()) : null
-    )
+    setAction('stop', hasStop ? noArgs(() => handlersRef.current.stop?.()) : null)
     setAction('seekbackward', (details) => {
       const delta = details.seekOffset
       handlersRef.current.seekBackward(typeof delta === 'number' && delta > 0 ? delta : 10)
@@ -157,22 +155,20 @@ export function useMediaSession(info: MediaSessionInfo, handlers: MediaSessionHa
         handlersRef.current.seekTo(details.seekTime)
       }
     })
-    setAction(
-      'previoustrack',
-      handlersRef.current.previous ? noArgs(() => handlersRef.current.previous?.()) : null
-    )
-    setAction(
-      'nexttrack',
-      handlersRef.current.next ? noArgs(() => handlersRef.current.next?.()) : null
-    )
-  }, [active])
+    setAction('previoustrack', hasPrev ? noArgs(() => handlersRef.current.previous?.()) : null)
+    setAction('nexttrack', hasNext ? noArgs(() => handlersRef.current.next?.()) : null)
+  }, [active, hasStop, hasPrev, hasNext])
 
-  // ---- Position state -------------------------------------------------------
-  // The OS extrapolates from the last reported position, so publishing only on
-  // `timeupdate` (~4 Hz) leaves the Windows scrubber visibly stuttering. A
-  // one-second heartbeat fills the gaps while playing. Both the publisher and
-  // the clock live in refs so that a new `position` value never restarts the
-  // interval.
+  // Clear OS media session cleanly on unmount.
+  useEffect(() => {
+    return () => {
+      if (!supports()) return
+      navigator.mediaSession.metadata = null
+      navigator.mediaSession.playbackState = 'none'
+      for (const action of ALL_ACTIONS) setAction(action, null)
+    }
+  }, [])
+
   const publishRef = useRef<(position: number, duration: number, rate: number) => void>(() => undefined)
   publishRef.current = (pos: number, dur: number, rate: number): void => {
     if (!supports() || !active) return
@@ -181,32 +177,30 @@ export function useMediaSession(info: MediaSessionInfo, handlers: MediaSessionHa
     try {
       navigator.mediaSession.setPositionState({ duration: dur, position: clamped, playbackRate: rate })
     } catch {
-      // Chromium rejects non-finite / out-of-range positions; ignore.
+      /* Chromium rejects non-finite / out-of-range positions */
     }
   }
 
-  const clockRef = useRef({ position, duration, playing })
-  clockRef.current = { position, duration, playing }
+  const safeRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1
+  const clockRef = useRef({ position, duration, playing, safeRate })
+  clockRef.current = { position, duration, playing, safeRate }
   const lastPublishedPosRef = useRef(-1)
 
-  // Publish immediately on state transitions (play/pause), duration changes,
-  // or non-linear jumps (seeks). Routine 4-60Hz timeupdates are handled smoothly
-  // by the 1-second heartbeat and the OS's native playback rate extrapolator.
   useEffect(() => {
     if (!supports() || !active) return
     const isSeek = Math.abs(position - lastPublishedPosRef.current) > 2
     if (!playing || isSeek) {
       lastPublishedPosRef.current = position
-      publishRef.current(position, duration, playing ? 1 : 0)
+      publishRef.current(position, duration, playing ? safeRate : 0)
     }
-  }, [position, duration, playing, active])
+  }, [position, duration, playing, active, safeRate])
 
   useEffect(() => {
     if (!supports() || !active || !playing) return
     const id = window.setInterval(() => {
-      const { position: pos, duration: dur } = clockRef.current
+      const { position: pos, duration: dur, safeRate: rate } = clockRef.current
       lastPublishedPosRef.current = pos
-      publishRef.current(pos, dur, 1)
+      publishRef.current(pos, dur, rate)
     }, 1000)
     return () => window.clearInterval(id)
   }, [active, playing])

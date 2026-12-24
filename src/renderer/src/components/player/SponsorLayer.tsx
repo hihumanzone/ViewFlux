@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import {
   SPONSOR_CATEGORY_COLORS,
   sponsorCategoryLabel,
@@ -7,7 +8,7 @@ import { clamp01 } from './types'
 
 const SPONSOR_COLOR_FALLBACK = '#2ba640'
 
-export function SponsorLayer({
+export const SponsorLayer = memo(function SponsorLayer({
   segments,
   duration
 }: {
@@ -37,4 +38,4 @@ export function SponsorLayer({
       })}
     </div>
   )
-}
+})

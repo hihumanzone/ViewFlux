@@ -86,17 +86,23 @@ export function PlayerDebugConsole({
     }
   }
 
-  const formatTimestamp = (timestamp: number, isoTime: string): string => {
+  const safeStringify = (value: unknown): string => {
     try {
-      const d = new Date(timestamp)
-      const h = String(d.getHours()).padStart(2, '0')
-      const m = String(d.getMinutes()).padStart(2, '0')
-      const s = String(d.getSeconds()).padStart(2, '0')
-      const ms = String(d.getMilliseconds()).padStart(3, '0')
-      return `${h}:${m}:${s}.${ms}`
+      return JSON.stringify(value, null, 2)
     } catch {
-      return isoTime.slice(11, 23)
+      return String(value)
     }
+  }
+
+  const formatTimestamp = (timestamp: number, isoTime: string): string => {
+    if (!Number.isFinite(timestamp)) return (isoTime || '').slice(11, 23) || '--:--:--.---'
+    const d = new Date(timestamp)
+    if (Number.isNaN(d.getTime())) return (isoTime || '').slice(11, 23) || '--:--:--.---'
+    const h = String(d.getHours()).padStart(2, '0')
+    const m = String(d.getMinutes()).padStart(2, '0')
+    const s = String(d.getSeconds()).padStart(2, '0')
+    const ms = String(d.getMilliseconds()).padStart(3, '0')
+    return `${h}:${m}:${s}.${ms}`
   }
 
   const getSubsystemClass = (subsystem: LogSubsystem): string => {
@@ -155,6 +161,7 @@ export function PlayerDebugConsole({
               key={cat}
               type="button"
               className={`player__debug-chip ${filter === cat ? 'player__debug-chip--active' : ''}`}
+              aria-pressed={filter === cat}
               onClick={() => setFilter(cat)}
             >
               {cat}
@@ -167,6 +174,7 @@ export function PlayerDebugConsole({
           <button
             type="button"
             className={`player__debug-btn ${autoScroll ? 'player__debug-btn--active' : ''}`}
+            aria-pressed={autoScroll}
             onClick={() => setAutoScroll((v) => !v)}
             title={autoScroll ? 'Auto-scroll: ON' : 'Auto-scroll: PAUSED'}
           >
@@ -265,7 +273,17 @@ export function PlayerDebugConsole({
                 className={`player__debug-row ${hasDetails ? 'player__debug-row--clickable' : ''} ${
                   isExpanded ? 'player__debug-row--expanded' : ''
                 }`}
+                role={hasDetails ? 'button' : undefined}
+                tabIndex={hasDetails ? 0 : undefined}
+                aria-expanded={hasDetails ? isExpanded : undefined}
                 onClick={() => hasDetails && toggleExpand(entry.id)}
+                onKeyDown={(e) => {
+                  if (!hasDetails) return
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    toggleExpand(entry.id)
+                  }
+                }}
               >
                 <div className="player__debug-line">
                   <span className="player__debug-timestamp">{timeStr}</span>
@@ -316,11 +334,11 @@ export function PlayerDebugConsole({
                         </pre>
                       </div>
                     )}
-                    {entry.data && (
+                    {entry.data && isExpanded && (
                       <div className="player__debug-field">
                         <span className="player__debug-label">PAYLOAD DATA:</span>
                         <pre className="player__debug-val player__debug-pre">
-                          {JSON.stringify(entry.data, null, 2)}
+                          {safeStringify(entry.data)}
                         </pre>
                       </div>
                     )}

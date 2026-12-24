@@ -2,12 +2,12 @@ import { useCallback, useEffect, useState } from 'react'
 import type { PlaybackLogEntry } from '../../../../shared/types'
 
 const MAX_LOGS = 500
-
-// In-memory circular buffer shared across player instance
 const logBuffer: PlaybackLogEntry[] = []
 const listeners = new Set<(logs: PlaybackLogEntry[]) => void>()
 
 let clientCounter = 0
+let activeSubscribers = 0
+let ipcUnsub: (() => void) | null = null
 
 function notifyListeners(): void {
   const snapshot = [...logBuffer]
@@ -20,6 +20,45 @@ function notifyListeners(): void {
   }
 }
 
+function pushEntry(entry: PlaybackLogEntry): void {
+  if (logBuffer.some((existing) => existing.id === entry.id)) return
+  logBuffer.push(entry)
+  if (logBuffer.length > MAX_LOGS) {
+    logBuffer.splice(0, logBuffer.length - MAX_LOGS)
+  }
+}
+
+function retainIpcSubscription(): void {
+  activeSubscribers++
+  if (activeSubscribers !== 1) return
+
+  // Hydrate recent redacted main-process events from the ring buffer on open.
+  void window.api
+    .setDebugConsoleActive?.(true)
+    .then((snapshot) => {
+      if (activeSubscribers === 0 || !Array.isArray(snapshot) || snapshot.length === 0) return
+      for (const item of snapshot) pushEntry(item)
+      logBuffer.sort((a, b) => a.timestamp - b.timestamp)
+      if (logBuffer.length > MAX_LOGS) logBuffer.splice(0, logBuffer.length - MAX_LOGS)
+      notifyListeners()
+    })
+    .catch(() => undefined)
+
+  ipcUnsub =
+    window.api.onPlayerDebugLog?.((entry) => {
+      pushEntry(entry)
+      notifyListeners()
+    }) ?? null
+}
+
+function releaseIpcSubscription(): void {
+  activeSubscribers = Math.max(0, activeSubscribers - 1)
+  if (activeSubscribers !== 0) return
+  ipcUnsub?.()
+  ipcUnsub = null
+  void window.api.setDebugConsoleActive?.(false)?.catch(() => undefined)
+}
+
 export function appendPlayerDebugLog(
   entry: Omit<PlaybackLogEntry, 'id' | 'timestamp' | 'isoTime'>
 ): void {
@@ -28,19 +67,14 @@ export function appendPlayerDebugLog(
     now.toTimeString().split(' ')[0] + '.' + String(now.getMilliseconds()).padStart(3, '0')
   clientCounter++
 
-  const fullEntry: PlaybackLogEntry = {
+  pushEntry({
     id: `rndr-${Date.now()}-${clientCounter}`,
     timestamp: now.getTime(),
     isoTime,
     ...entry
-  }
-
-  logBuffer.push(fullEntry)
-  if (logBuffer.length > MAX_LOGS) {
-    logBuffer.splice(0, logBuffer.length - MAX_LOGS)
-  }
-
-  notifyListeners()
+  })
+  // Only push React updates when at least one Debug Console is actually open.
+  if (listeners.size > 0) notifyListeners()
 }
 
 export function clearPlayerDebugLogs(): void {
@@ -50,7 +84,6 @@ export function clearPlayerDebugLogs(): void {
 
 export function formatLogsForClipboard(logs: PlaybackLogEntry[]): string {
   if (logs.length === 0) return 'No playback debug logs recorded.'
-
   const header = [
     '# ViewFlux Playback Debug Log Trace',
     `Generated at: ${new Date().toISOString()}`,
@@ -70,7 +103,7 @@ export function formatLogsForClipboard(logs: PlaybackLogEntry[]): string {
       try {
         parts.push(`  Payload:    ${JSON.stringify(log.data)}`)
       } catch {
-        /* ignore serialization error */
+        /* ignore */
       }
     }
     return parts.join('\n')
@@ -79,29 +112,20 @@ export function formatLogsForClipboard(logs: PlaybackLogEntry[]): string {
   return header + lines.join('\n\n')
 }
 
-export function usePlayerDebugLogs() {
-  const [logs, setLogs] = useState<PlaybackLogEntry[]>(() => [...logBuffer])
+export function usePlayerDebugLogs(active = true) {
+  const [logs, setLogs] = useState<PlaybackLogEntry[]>(() => (active ? [...logBuffer] : []))
 
   useEffect(() => {
-    const listener = (updated: PlaybackLogEntry[]): void => {
-      setLogs(updated)
-    }
+    if (!active) return
+    setLogs([...logBuffer])
+    const listener = (updated: PlaybackLogEntry[]): void => setLogs(updated)
     listeners.add(listener)
-
-    // Subscribe to Main Process proxy/manifest logs via preload IPC
-    const unsubscribeIpc = window.api.onPlayerDebugLog?.((entry) => {
-      logBuffer.push(entry)
-      if (logBuffer.length > MAX_LOGS) {
-        logBuffer.splice(0, logBuffer.length - MAX_LOGS)
-      }
-      notifyListeners()
-    })
-
+    retainIpcSubscription()
     return () => {
       listeners.delete(listener)
-      unsubscribeIpc?.()
+      releaseIpcSubscription()
     }
-  }, [])
+  }, [active])
 
   const log = useCallback(
     (

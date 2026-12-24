@@ -10,20 +10,19 @@ export interface SeekBarProps {
   buffered: [number, number][]
   chapters?: Chapter[]
   segments: SponsorSegment[]
-  /**
-   * Present for live streams: the sliding DVR window plus how far the playhead
-   * currently sits behind its live edge. A live stream has no total duration,
-   * so the bar is remapped onto `[live.start, live.end]` and the tooltip shows
-   * a negative offset from the edge instead of an absolute timestamp.
-   */
   live?: (LiveWindow & { behind: number }) | null
   onSeek: (time: number) => void
   onScrubStart?: () => void
   onScrubEnd?: () => void
 }
 
-/** A window this short is not worth scrubbing; treat it as "nothing to seek". */
 const MIN_SPAN = 0.5
+
+function formatLiveOffset(secondsBehind: number): string {
+  const s = Math.round(secondsBehind)
+  if (s < 1) return 'LIVE'
+  return s >= 60 ? `-${fmt(s)}` : `-${s}s`
+}
 
 export const SeekBar = memo(function SeekBar({
   duration,
@@ -43,14 +42,26 @@ export const SeekBar = memo(function SeekBar({
   const [hoverX, setHoverX] = useState<number | null>(null)
   const [barWidth, setBarWidth] = useState<number | null>(null)
   const [tooltipWidth, setTooltipWidth] = useState<number>(100)
+  const barRef = useRef<HTMLDivElement>(null)
+  const barRectRef = useRef<DOMRect | null>(null)
   const tooltipRef = useRef<HTMLDivElement>(null)
   const scrubTimeRef = useRef(0)
   const resetTimerRef = useRef<number | null>(null)
 
+  useEffect(() => {
+    const el = barRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => {
+      const rect = el.getBoundingClientRect()
+      barRectRef.current = rect
+      if (rect.width > 0) setBarWidth(rect.width)
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
   const scheduleSeekTargetReset = (): void => {
-    if (resetTimerRef.current !== null) {
-      window.clearTimeout(resetTimerRef.current)
-    }
+    if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current)
     resetTimerRef.current = window.setTimeout(() => {
       resetTimerRef.current = null
       setSeekTarget(null)
@@ -59,52 +70,58 @@ export const SeekBar = memo(function SeekBar({
 
   useEffect(() => {
     return () => {
-      if (resetTimerRef.current !== null) {
-        window.clearTimeout(resetTimerRef.current)
-      }
+      if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current)
     }
   }, [])
 
-  // VOD scrubs [0, duration]; live scrubs the DVR window, whose `start` slides
-  // forward as the broadcast continues. Everything below is expressed relative
-  // to `rangeStart` so one code path serves both.
   const rangeStart = live ? live.start : 0
   const rangeEnd = live ? live.end : duration
   const span = rangeEnd - rangeStart
   const hasRange = Number.isFinite(span) && span >= MIN_SPAN
   const displayTime = seekTarget ?? (scrubbing ? scrubTime : currentTime)
 
-  /** Pointer x-position → presentation time inside the active range. */
   const timeFromFraction = (fraction: number): number =>
     rangeStart + fraction * (hasRange ? span : 0)
 
-  const fractionFromEvent = (event: React.PointerEvent<HTMLDivElement>): number => {
-    const rect = event.currentTarget.getBoundingClientRect()
-    return clamp01((event.clientX - rect.left) / rect.width)
+  const getBarRect = (el: HTMLDivElement): DOMRect => {
+    const rect = el.getBoundingClientRect()
+    barRectRef.current = rect
+    return rect
   }
 
-  const updateScrub = (event: React.PointerEvent<HTMLDivElement>): void => {
-    const time = timeFromFraction(fractionFromEvent(event))
+  const fractionFromEvent = (event: React.PointerEvent<HTMLDivElement>, refreshRect = false): number => {
+    const rect =
+      refreshRect || !barRectRef.current
+        ? getBarRect(event.currentTarget)
+        : barRectRef.current
+    const width = rect.width || 1
+    return clamp01((event.clientX - rect.left) / width)
+  }
+
+  const onSeekDown = (event: React.PointerEvent<HTMLDivElement>): void => {
+    if (!hasRange || event.button !== 0) return
+    event.currentTarget.setPointerCapture(event.pointerId)
+    const rect = getBarRect(event.currentTarget)
+    if (rect.width > 0) setBarWidth(rect.width)
+    setScrubbing(true)
+    onScrubStart?.()
+    const time = timeFromFraction(clamp01((event.clientX - rect.left) / (rect.width || 1)))
     scrubTimeRef.current = time
     setScrubTime(time)
   }
 
-  const onSeekDown = (event: React.PointerEvent<HTMLDivElement>): void => {
-    if (!hasRange) return
-    event.currentTarget.setPointerCapture(event.pointerId)
-    setScrubbing(true)
-    onScrubStart?.()
-    updateScrub(event)
-  }
-
   const onSeekMove = (event: React.PointerEvent<HTMLDivElement>): void => {
     if (scrubbing) {
-      updateScrub(event)
+      const time = timeFromFraction(fractionFromEvent(event))
+      scrubTimeRef.current = time
+      setScrubTime(time)
     } else if (hasRange) {
-      const rect = event.currentTarget.getBoundingClientRect()
-      setHoverFraction(clamp01((event.clientX - rect.left) / rect.width))
-      setHoverX(event.clientX - rect.left)
-      setBarWidth(rect.width)
+      const rect = barRectRef.current ?? getBarRect(event.currentTarget)
+      const width = rect.width || 1
+      const localX = event.clientX - rect.left
+      setHoverFraction(clamp01(localX / width))
+      setHoverX(localX)
+      if (barWidth !== width) setBarWidth(width)
     }
   }
 
@@ -117,10 +134,17 @@ export const SeekBar = memo(function SeekBar({
     scheduleSeekTargetReset()
   }
 
+  const onSeekCancel = (): void => {
+    if (!scrubbing) return
+    setScrubbing(false)
+    onScrubEnd?.()
+  }
+
   const onPointerLeave = (): void => {
     if (!scrubbing) {
       setHoverFraction(null)
       setHoverX(null)
+      barRectRef.current = null
     }
   }
 
@@ -139,11 +163,9 @@ export const SeekBar = memo(function SeekBar({
         case 'PageUp':
           return displayTime + 60
         case 'Home':
-          // Oldest point still in the DVR window.
           return rangeStart
         case 'End':
-          // Newest point still in the DVR window, i.e. the live edge.
-          return rangeEnd
+          return live ? rangeEnd : Math.max(rangeStart, rangeEnd - 0.1)
         default:
           return null
       }
@@ -158,32 +180,30 @@ export const SeekBar = memo(function SeekBar({
     scheduleSeekTargetReset()
   }
 
-  /** Playhead position along the bar, 0-100. */
   const playheadPct = hasRange ? clamp01((displayTime - rangeStart) / span) * 100 : 0
-  const maxBufferedTime = Math.max(0, ...buffered.map(([, end]) => end))
-  const bufferedPct = hasRange ? clamp01((maxBufferedTime - rangeStart) / span) * 100 : 0
+  const maxBufferedTime = buffered.length > 0 ? Math.max(...buffered.map(([, end]) => end)) : 0
   const hasChapters = !live && chapters.length > 0
-
-  // Live: the "played" bar runs from the playhead *to the live edge*, so the
-  // fill reads as "how much live is still ahead of you" rather than "how much
-  // of the video you have watched" — absolute presentation timestamps are
-  // meaningless on a stream that never ends.
   const behindPct = live && hasRange ? clamp01((rangeEnd - displayTime) / span) * 100 : 0
   const behindSeconds = live ? Math.max(0, rangeEnd - displayTime) : 0
 
-  const chapterMetas = useMemo(() => {
-    return chapters.map((ch) => ({
-      title: ch.title,
-      start: ch.start,
-      end: ch.end,
-      chDur: Math.max(0.1, ch.end - ch.start),
-      label: `${ch.title} (${fmt(ch.start)} - ${fmt(ch.end)})`
-    }))
-  }, [chapters])
+  const chapterMetas = useMemo(
+    () =>
+      chapters.map((ch) => ({
+        title: ch.title,
+        start: ch.start,
+        end: ch.end,
+        chDur: Math.max(0.1, ch.end - ch.start)
+      })),
+    [chapters]
+  )
 
-  // Hover preview calculations
   const hoverTime = hoverFraction != null && hasRange ? timeFromFraction(hoverFraction) : null
   const hoverPct = hoverFraction != null ? clamp01(hoverFraction) * 100 : null
+
+  const activeChapter = useMemo(() => {
+    if (!hasChapters) return null
+    return chapters.find((c) => displayTime >= c.start && displayTime < c.end) ?? null
+  }, [displayTime, hasChapters, chapters])
 
   const hoverChapter = useMemo(() => {
     if (hoverTime == null || !hasChapters) return null
@@ -199,47 +219,38 @@ export const SeekBar = memo(function SeekBar({
   const displayHover = tooltipPresence.value
 
   useEffect(() => {
-    if (!showTooltip || !tooltipRef.current) return
-    const w = tooltipRef.current.offsetWidth
-    if (w > 0 && w !== tooltipWidth) {
-      setTooltipWidth(w)
-    }
-  }, [showTooltip, hoverChapter?.title, live, hoverTime, tooltipWidth])
+    if (!showTooltip || !tooltipRef.current || typeof ResizeObserver === 'undefined') return
+    const el = tooltipRef.current
+    const ro = new ResizeObserver(() => {
+      const w = el.offsetWidth
+      if (w > 0) setTooltipWidth(w)
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [showTooltip])
 
   const lastTooltipLeftRef = useRef<number | null>(null)
   const tooltipStyle = useMemo(() => {
     if (hoverX != null && barWidth != null) {
       const tw = tooltipWidth || 100
       const pad = 8
-      const minLeft = pad
       const maxLeft = Math.max(pad, barWidth - tw - pad)
-      const idealLeft = hoverX - tw / 2
-      const clampedLeft = Math.max(minLeft, Math.min(maxLeft, idealLeft))
+      const clampedLeft = Math.max(pad, Math.min(maxLeft, hoverX - tw / 2))
       lastTooltipLeftRef.current = clampedLeft
-      return {
-        left: `${clampedLeft}px`,
-        transform: 'none'
-      }
+      return { left: `${clampedLeft}px`, transform: 'none' }
     }
     if (lastTooltipLeftRef.current != null && tooltipPresence.mounted) {
-      return {
-        left: `${lastTooltipLeftRef.current}px`,
-        transform: 'none'
-      }
+      return { left: `${lastTooltipLeftRef.current}px`, transform: 'none' }
     }
     return undefined
   }, [hoverX, barWidth, tooltipWidth, tooltipPresence.mounted])
 
   useEffect(() => {
-    if (!tooltipPresence.mounted) {
-      lastTooltipLeftRef.current = null
-    }
+    if (!tooltipPresence.mounted) lastTooltipLeftRef.current = null
   }, [tooltipPresence.mounted])
 
   const ariaValue = live
     ? {
-        // Relative to the window start, so the values mean something to a
-        // screen reader instead of being a 20-hour presentation timestamp.
         'aria-valuemin': 0,
         'aria-valuemax': Math.max(0, Math.round(span)),
         'aria-valuenow': Math.max(0, Math.round(displayTime - rangeStart)),
@@ -250,11 +261,14 @@ export const SeekBar = memo(function SeekBar({
         'aria-valuemin': 0,
         'aria-valuemax': Math.max(0, Math.floor(duration)),
         'aria-valuenow': Math.floor(displayTime),
-        'aria-valuetext': `${fmt(displayTime)} of ${fmt(duration)}`
+        'aria-valuetext': activeChapter
+          ? `${fmt(displayTime)} of ${fmt(duration)}, ${activeChapter.title}`
+          : `${fmt(displayTime)} of ${fmt(duration)}`
       }
 
   return (
     <div
+      ref={barRef}
       className={`seek${scrubbing ? ' seek--scrubbing' : ''}${live ? ' seek--live' : ''}`}
       role="slider"
       tabIndex={0}
@@ -266,11 +280,10 @@ export const SeekBar = memo(function SeekBar({
       onPointerDown={onSeekDown}
       onPointerMove={onSeekMove}
       onPointerUp={onSeekUp}
-      onPointerCancel={onSeekUp}
+      onPointerCancel={onSeekCancel}
       onPointerLeave={onPointerLeave}
       onKeyDown={onSeekKeyDown}
     >
-      {/* Floating Hover Time Preview Tooltip */}
       {tooltipPresence.mounted && displayHover && (
         <div
           ref={tooltipRef}
@@ -282,7 +295,7 @@ export const SeekBar = memo(function SeekBar({
         >
           {live ? (
             <span className="seek__tooltip-time seek__tooltip-time--live">
-              {rangeEnd - displayHover.time >= 1 ? `-${Math.round(rangeEnd - displayHover.time)}s` : 'LIVE'}
+              {formatLiveOffset(rangeEnd - displayHover.time)}
             </span>
           ) : (
             <span className="seek__tooltip-time">{fmt(displayHover.time)}</span>
@@ -298,25 +311,17 @@ export const SeekBar = memo(function SeekBar({
           {chapterMetas.map((ch, idx) => {
             const playedInCh = Math.max(0, Math.min(displayTime - ch.start, ch.chDur))
             const chPlayedPct = (playedInCh / ch.chDur) * 100
-
             const bufInCh = Math.max(0, Math.min(maxBufferedTime - ch.start, ch.chDur))
             const chBufPct = (bufInCh / ch.chDur) * 100
 
             return (
               <div
-                key={idx}
+                key={`${ch.start}-${idx}`}
                 className="seek__chapter-segment"
                 style={{ flex: ch.chDur }}
-                title={ch.label}
               >
-                <div
-                  className="seek__chapter-buffered"
-                  style={{ width: `${chBufPct}%` }}
-                />
-                <div
-                  className="seek__chapter-played"
-                  style={{ width: `${chPlayedPct}%` }}
-                />
+                <div className="seek__chapter-buffered" style={{ width: `${chBufPct}%` }} />
+                <div className="seek__chapter-played" style={{ width: `${chPlayedPct}%` }} />
               </div>
             )
           })}
@@ -324,7 +329,19 @@ export const SeekBar = memo(function SeekBar({
         </div>
       ) : (
         <div className="seek__track">
-          <div className="seek__buffered" style={{ width: `${bufferedPct}%` }} />
+          {hasRange &&
+            buffered.map(([bStart, bEnd], i) => {
+              const left = clamp01((bStart - rangeStart) / span) * 100
+              const right = clamp01((bEnd - rangeStart) / span) * 100
+              if (right <= left) return null
+              return (
+                <div
+                  key={`${i}-${Math.round(bStart)}`}
+                  className="seek__buffered"
+                  style={{ left: `${left}%`, width: `${right - left}%` }}
+                />
+              )
+            })}
           {hoverPct != null && (
             <div className="seek__hover-preview" style={{ width: `${hoverPct}%` }} />
           )}

@@ -5,14 +5,12 @@
  * `SilenceSkippingAudioProcessor` (the engine used by NewPipe and LibreTube Android).
  *
  * It uses:
- *  - 1024 / 32768 (~ -30.1 dBFS) silence threshold level.
- *  - 150 ms minimum silence duration before activation (inter-word pauses are untouched).
- *  - 25 ms lead-in and lead-out audio padding across skipped segments with cosine S-curve fades.
- *  - 10% soft room presence volume retention during silence.
- *  - A 50 ms lookahead ring buffer delay line in the worklet thread, which signals the
- *    main thread to restore normal playback rate BEFORE speech exits the buffer and
- *    retroactively applies the 25 ms padding fade-in, eliminating cut-off words,
- *    volume jumps, and buffering/resampler artifacts.
+ *  - ~ -31 dBFS adaptive noise-floor silence threshold.
+ *  - 180 ms minimum silence duration before activation (inter-word pauses are untouched).
+ *  - 30 ms lead-in and 25 ms lead-out audio padding across skipped segments with cosine S-curve fades.
+ *  - Muted output (gain = 0) during fast-forwarded silence to avoid WSOLA fluttering artifacts.
+ *  - A 70 ms lookahead ring buffer delay line in the worklet thread (30 ms padding + 40 ms
+ *    resampler/IPC settle), restoring normal rate before speech exits the buffer.
  */
 
 /** Default speed factor applied to media during sustained silence. */
@@ -24,8 +22,6 @@ const PROCESSOR_NAME = 'silence-skipping-processor'
 export type SilenceSkipperOptions = {
   /** Safe moment to speed the media element up / restore normal rate. */
   onBoostChange: (boost: boolean) => void
-  /** Optional callback if silence skipping state changes. */
-  onSkippingChange?: (skipping: boolean) => void
 }
 
 export type SilenceSkipper = {
@@ -66,7 +62,6 @@ export async function createSilenceSkipper(
     const data = event.data
     if (!data) return
     if (data.type === 'boost') options.onBoostChange(data.value === true)
-    else if (data.type === 'skipping') options.onSkippingChange?.(data.value === true)
   }
 
   return {

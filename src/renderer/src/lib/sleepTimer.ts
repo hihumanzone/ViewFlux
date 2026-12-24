@@ -109,6 +109,7 @@ export function setSleepTimer(minutes: number | null, video?: HTMLVideoElement |
     notify()
     activeShowOsd?.('Sleep timer: end of video', 'timer')
   } else {
+    if (!Number.isFinite(minutes) || minutes <= 0) return
     const totalSec = Math.round(minutes * 60)
     const endTimestamp = Date.now() + totalSec * 1000
 
