@@ -132,6 +132,11 @@ export function formatPlayerError(err: unknown): PlayerErrorInfo {
       : null
 
   const code = (errObj as { code?: number })?.code
+  const data = (errObj as { data?: unknown })?.data
+  const httpStatus =
+    code === 1001 && Array.isArray(data) && typeof data[1] === 'number' && data[1] >= 100 && data[1] <= 599
+      ? data[1]
+      : undefined
   const rawMessage =
     (errObj as { message?: string })?.message ??
     (err instanceof Error ? err.message : typeof err === 'string' ? err : '')
@@ -140,7 +145,7 @@ export function formatPlayerError(err: unknown): PlayerErrorInfo {
     return {
       title: 'Playback failed',
       message: rawMessage,
-      code: typeof code === 'number' ? code : 1001
+      code: typeof code === 'number' ? code : undefined
     }
   }
 
@@ -148,8 +153,8 @@ export function formatPlayerError(err: unknown): PlayerErrorInfo {
     return {
       title: 'Seek timed out',
       message:
-        'Video playback could not resume at the requested timestamp. This can happen if YouTube temporarily throttles stream chunks or during connection stalls.',
-      code: typeof code === 'number' ? code : 1003
+        'Video playback could not resume at the requested timestamp. This can happen during temporary throttling or severe connection stalls.',
+      code: typeof code === 'number' ? code : undefined
     }
   }
 
@@ -157,14 +162,30 @@ export function formatPlayerError(err: unknown): PlayerErrorInfo {
     return {
       title: 'Playback stalled',
       message: 'Video stopped advancing during playback. Automatic recovery attempts were unsuccessful.',
-      code: typeof code === 'number' ? code : 1001
+      code: typeof code === 'number' ? code : undefined
+    }
+  }
+
+  if (httpStatus === 403 || httpStatus === 410) {
+    return {
+      title: 'Stream access expired',
+      message: `The media server rejected this stream URL (HTTP ${httpStatus}). Refreshing with Retry usually resolves it.`,
+      code: 1001
+    }
+  }
+
+  if (httpStatus === 429) {
+    return {
+      title: 'Temporarily rate-limited',
+      message: 'Too many stream requests were sent in a short time (HTTP 429). Wait a moment and click Retry.',
+      code: 1001
     }
   }
 
   if (code === 1010) {
     return {
       title: 'Stream download failed',
-      message: 'Repeated attempts to download the media stream from YouTube failed. Please check your connection or try retrying.',
+      message: 'Repeated attempts to download the media stream failed. Please check your connection or try retrying.',
       code: 1010
     }
   }
@@ -172,7 +193,9 @@ export function formatPlayerError(err: unknown): PlayerErrorInfo {
   if (code === 1001) {
     return {
       title: 'Stream connection error',
-      message: 'The media server returned an error while loading video segments (HTTP 1001). This is usually temporary.',
+      message: httpStatus
+        ? `The media server returned HTTP ${httpStatus} while loading video segments. This is usually temporary.`
+        : 'The media server returned an unexpected response while loading video segments. This is usually temporary.',
       code: 1001
     }
   }
@@ -198,6 +221,14 @@ export function formatPlayerError(err: unknown): PlayerErrorInfo {
       title: 'Live stream interrupted',
       message: 'A live broadcast segment expired or is no longer available.',
       code: 1011
+    }
+  }
+
+  if (code === 3017) {
+    return {
+      title: 'Media buffer full',
+      message: 'The player ran out of temporary media buffer space. Clicking Retry will rebuild the buffer cleanly.',
+      code: 3017
     }
   }
 

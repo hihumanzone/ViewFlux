@@ -13,6 +13,15 @@ import {
 } from './shakaConfig'
 import { usePlaybackWatchdog } from './usePlaybackWatchdog'
 import {
+  PROACTIVE_PRELOAD_WARN_SEC,
+  RecoveryBudget,
+  clampResumePosition,
+  classifyShakaError,
+  getBufferedAheadSeconds,
+  selectRecoveryTier,
+  shouldTriggerStallWatchdog
+} from './recoveryPolicy'
+import {
   audioCode,
   formatPlayerError,
   normLang,
@@ -59,26 +68,6 @@ export interface UseShakaPlayerProps {
   onCaptionsToggle?: (visible: boolean) => void
   onOsd?: (text: string, icon?: string) => void
 }
-
-/** `shaka.util.Error.Code.LOAD_INTERRUPTED` — see `onPlayerError` for why. */
-const CODE_LOAD_INTERRUPTED = 7000
-
-/**
- * Networking (1001 `BAD_HTTP_STATUS`, 1002 `HTTP_ERROR`, 1003 `TIMEOUT`) and
- * MSE/transform failures (3014-3019). All of these clear up on a fresh
- * manifest, and on a live stream a fresh manifest is exactly what the playlist
- * refresh would have produced anyway — so they must not be fatal.
- */
-const RECOVERABLE_CODES = new Set([1001, 1002, 1003, 1010, 3014, 3015, 3016, 3017, 3018, 3019])
-
-/**
- * Codes that only make sense to retry on a live stream, where the resource in
- * question is regenerated constantly: 1011 `SEGMENT_MISSING` (a segment aged
- * out of the 30 s window between the playlist poll and the fetch) and 4053
- * `HLS_EMPTY_MEDIA_PLAYLIST` (emitted for the first poll of a broadcast that
- * has not produced a segment yet).
- */
-const LIVE_RECOVERABLE_CODES = new Set([1011, 4053])
 
 /** How far behind the live edge we still count as "live" for the UI. */
 const LIVE_EDGE_TOLERANCE = 8
@@ -130,6 +119,8 @@ export function useShakaPlayer({
   const [buffered, setBuffered] = useState<[number, number][]>([])
 
   const clearError = useCallback(() => {
+    // Reset retry budget on dismiss so subsequent transient stalls can recover cleanly.
+    recoveryBudgetRef.current.reset()
     setStatus('ready')
     setErrorMsg('')
     setErrorTitle('')
@@ -149,9 +140,9 @@ export function useShakaPlayer({
       action: 'USER_RETRY',
       message: 'User initiated manual playback retry',
       trigger: 'User clicked Retry button',
-      nextStep: 'Resetting recovery counter and invoking recoverPlayback("user retry")'
+      nextStep: 'Resetting recovery budget and invoking recoverPlayback("user retry")'
     })
-    recoveryCount.current = 0
+    recoveryBudgetRef.current.reset()
     recoverySuccessTimeRef.current = 0
     recoveryResumePosRef.current = 0
     recoveryActiveRef.current = false
@@ -165,7 +156,7 @@ export function useShakaPlayer({
     setStatusText('Reconnecting to stream…')
     setBusy(true)
     if (recoverPlaybackRef.current) {
-      await recoverPlaybackRef.current('user retry')
+      await recoverPlaybackRef.current('user retry', { skipBackgroundRetry: true })
     }
   }, [])
   /** Authoritative liveness, as reported by Shaka after the manifest loads. */
@@ -190,17 +181,20 @@ export function useShakaPlayer({
   statusRef.current = status
   const playingRef = useRef(playing)
   playingRef.current = playing
-  const recoveryCount = useRef(0)
-  const lastRecoveryRef = useRef(0)
-  const lastRecoveryPosRef = useRef(0)
+  const recoveryBudgetRef = useRef(new RecoveryBudget(3, 3, 120_000))
   const isRecoveringRef = useRef(false)
   const recoveryActiveRef = useRef(false)
   const recoverySuccessTimeRef = useRef(0)
   const recoveryResumePosRef = useRef(0)
   const lastProgressRef = useRef({ t: 0, at: Date.now() })
+  const lastNetworkActivityRef = useRef(Date.now())
+  const isOnlineRef = useRef(typeof navigator !== 'undefined' ? navigator.onLine : true)
   const liveRef = useRef(false)
   liveRef.current = live
-  const recoverPlaybackRef = useRef<((reason: string) => Promise<void>) | null>(null)
+  const recoverPlaybackRef = useRef<
+    ((reason: string, opts?: { skipBackgroundRetry?: boolean }) => Promise<void>) | null
+  >(null)
+  const backgroundHealRef = useRef<((reason: string) => Promise<boolean>) | null>(null)
   const failPermanentlyRef = useRef<((reason: unknown) => void) | null>(null)
   const selectedHeightRef = useRef<number | null>(null)
   selectedHeightRef.current = selectedHeight
@@ -208,8 +202,21 @@ export function useShakaPlayer({
   selectedAudioTierRef.current = selectedAudioTier
   const preferredQualityRef = useRef(preferredQuality)
   preferredQualityRef.current = preferredQuality
+  const initialVolumeRef = useRef(initialVolume)
+  initialVolumeRef.current = initialVolume
+  const initialSpeedRef = useRef(safeInitialSpeed)
+  initialSpeedRef.current = safeInitialSpeed
+  const preservePitchRef = useRef(preservePitch)
+  preservePitchRef.current = preservePitch
+  const autoplayRef = useRef(autoplay)
+  autoplayRef.current = autoplay
+  const alwaysShowCaptionsRef = useRef(alwaysShowCaptions)
+  alwaysShowCaptionsRef.current = alwaysShowCaptions
+  const onOsdRef = useRef(onOsd)
+  onOsdRef.current = onOsd
   const progressiveTriedRef = useRef(false)
   const progressiveActiveRef = useRef(false)
+  const recoveryGenRef = useRef(0)
   /**
    * The audio language we want playing: the viewer's explicit pick, or else the
    * original dub. Survives manifest reloads (which rebuild Shaka's adaptation
@@ -370,11 +377,15 @@ export function useShakaPlayer({
 
   const reapplyCaptionsAfterLoad = useCallback(async (): Promise<void> => {
     const player = playerRef.current
-    if (!player) return
+    if (!player || liveRef.current) return
     const currentCaptions = captionsRef.current
-    if (!currentCaptions || currentCaptions.length === 0) return
+    if (!currentCaptions || currentCaptions.length === 0) {
+      setTextTracks(player.getTextTracks())
+      return
+    }
 
     for (const caption of currentCaptions) {
+      if (playerRef.current !== player) return
       try {
         await player.addTextTrackAsync(
           caption.url,
@@ -388,6 +399,7 @@ export function useShakaPlayer({
         /* ignore individual failure */
       }
     }
+    if (playerRef.current !== player) return
 
     const wantedTranslation = activeTranslationLangRef.current
     if (wantedTranslation) {
@@ -411,6 +423,7 @@ export function useShakaPlayer({
         }
       }
     }
+    if (playerRef.current !== player) return
 
     const updated = player.getTextTracks()
     setTextTracks(updated)
@@ -902,9 +915,24 @@ export function useShakaPlayer({
 
     let retryTimer: ReturnType<typeof setTimeout> | null = null
     let retryPending = false
+    let bgHealInFlight = false
+    let bufferingStartAt = 0
+
+    const readBufferedAhead = (): number => {
+      const ranges: [number, number][] = []
+      for (let i = 0; i < video.buffered.length; i++) {
+        ranges.push([video.buffered.start(i), video.buffered.end(i)])
+      }
+      return getBufferedAheadSeconds(ranges, video.currentTime)
+    }
+
+    const markNetworkActivity = (): void => {
+      lastNetworkActivityRef.current = Date.now()
+    }
 
     const failPermanently = (errOrReason: unknown): void => {
       if (disposed) return
+      recoveryGenRef.current += 1
       if (retryTimer) {
         clearTimeout(retryTimer)
         retryTimer = null
@@ -920,14 +948,14 @@ export function useShakaPlayer({
       setBusy(false)
       setStatusText('')
       const formatted = formatPlayerError(
-        errOrReason || { code: 1001, message: 'Playback failed after 3 recovery attempts' }
+        errOrReason || { message: 'Playback failed after multiple recovery attempts' }
       )
       setErrorTitle(formatted.title || 'Playback failed')
       setErrorMsg(
         formatted.message ||
-          'Video stopped playing and could not be recovered after 3 attempts. Please check your connection or try retrying.'
+          'Video stopped playing and could not be recovered after multiple attempts. Please check your connection or try retrying.'
       )
-      setErrorCode(formatted.code ?? 1001)
+      setErrorCode(formatted.code)
       setStatus('error')
 
       const rawErr =
@@ -937,28 +965,29 @@ export function useShakaPlayer({
             ? JSON.stringify(errOrReason, Object.getOwnPropertyNames(errOrReason))
             : String(errOrReason)
 
+      const reloadCount = recoveryBudgetRef.current.getReloadCount()
       appendPlayerDebugLog({
         level: 'ERROR',
         subsystem: 'RECOVERY',
         action: 'PERMANENT_FAILURE',
-        message: `Playback failed permanently after ${recoveryCount.current} recovery attempt(s): ${formatted.title}`,
+        message: `Playback failed permanently after ${reloadCount} reload attempt(s): ${formatted.title}`,
         trigger: String(errOrReason),
         nextStep: 'Displaying player error card with debug console and manual retry option',
         rawError: rawErr,
-        data: { formattedCode: formatted.code, attempts: recoveryCount.current, videoTime: video.currentTime }
+        data: { formattedCode: formatted.code, reloads: reloadCount, videoTime: video.currentTime }
       })
     }
 
     const tryProgressiveFallback = async (resumeAt: number): Promise<boolean> => {
       if (disposed || liveRef.current || progressiveTriedRef.current) return false
       progressiveTriedRef.current = true
-      setStatusText('DASH unavailable — switching to progressive fallback…')
+      setStatusText('DASH unavailable — switching to compatibility mode…')
       appendPlayerDebugLog({
         level: 'WARN',
         subsystem: 'RECOVERY',
         action: 'PROGRESSIVE_FALLBACK_START',
         message: 'Attempting progressive muxed stream fallback after exhausting DASH attempts',
-        trigger: 'recoverPlayback exhausted DASH retries',
+        trigger: 'DASH recovery exhausted',
         nextStep: 'Requesting progressive muxed URL via window.api.getProgressiveUrl'
       })
       try {
@@ -981,7 +1010,7 @@ export function useShakaPlayer({
           }
           const onLoaded = (): void => finish(true)
           const onErr = (): void => finish(false)
-          const timeoutId = window.setTimeout(() => finish(false), 12_000)
+          const timeoutId = window.setTimeout(() => finish(false), 18_000)
           video.addEventListener('loadedmetadata', onLoaded, { once: true })
           video.addEventListener('error', onErr, { once: true })
           video.src = progressiveUrl
@@ -993,13 +1022,16 @@ export function useShakaPlayer({
         }
 
         progressiveActiveRef.current = true
-        video.preservesPitch = preservePitch
-        video.playbackRate = safeInitialSpeed
-        video.volume = Math.min(1, Math.max(0, initialVolume))
+        video.preservesPitch = preservePitchRef.current
+        video.playbackRate = initialSpeedRef.current
+        if (video.dataset.vfAudioGraph !== '1') {
+          video.volume = Math.min(1, Math.max(0, initialVolumeRef.current))
+        }
         const end = video.duration || 0
-        if (Number.isFinite(resumeAt) && resumeAt > 0.5 && (!end || resumeAt < end - 1)) {
+        const target = clampResumePosition(resumeAt, end, false)
+        if (target !== undefined) {
           try {
-            video.currentTime = resumeAt
+            video.currentTime = target
           } catch {
             /* ignore seek error */
           }
@@ -1014,8 +1046,11 @@ export function useShakaPlayer({
         setErrorTitle('')
         setErrorCode(undefined)
         lastProgressRef.current = { t: video.currentTime, at: Date.now() }
-        void video.play().catch(() => undefined)
-        onOsd?.('Switched to compatibility mode', 'tune')
+        markNetworkActivity()
+        if (autoplayRef.current) {
+          void video.play().catch(() => undefined)
+        }
+        onOsdRef.current?.('Switched to compatibility mode', 'tune')
         appendPlayerDebugLog({
           level: 'INFO',
           subsystem: 'RECOVERY',
@@ -1030,8 +1065,73 @@ export function useShakaPlayer({
       }
     }
 
-    const recoverPlayback = async (reason: string): Promise<void> => {
+    const attemptFallbackOrFail = async (resumeAt: number, reason: unknown): Promise<void> => {
       if (disposed) return
+      const switched = await tryProgressiveFallback(resumeAt)
+      if (!switched) failPermanently(reason)
+    }
+
+    /**
+     * Tier 2 recovery: heals buffering failures in the background while the
+     * viewer keeps watching already-buffered content — refreshes stream URLs
+     * inside `StreamRegistry` and invokes `player.retryStreaming()` with ZERO
+     * `player.load()` teardown, ZERO buffer wipe, and NO blocking spinner.
+     */
+    const backgroundHeal = async (reason: string): Promise<boolean> => {
+      if (disposed || bgHealInFlight || isRecoveringRef.current || progressiveActiveRef.current) {
+        return false
+      }
+      if (!isOnlineRef.current) return false
+      if (!recoveryBudgetRef.current.canBackgroundRetry()) return false
+
+      bgHealInFlight = true
+      const attempt = recoveryBudgetRef.current.recordBackgroundRetry()
+      const bufferedAhead = readBufferedAhead()
+      appendPlayerDebugLog({
+        level: 'INFO',
+        subsystem: 'RECOVERY',
+        action: 'BACKGROUND_HEAL_START',
+        message: `Background stream heal (${attempt}/${recoveryBudgetRef.current.maxBackgroundRetries}) while ${bufferedAhead.toFixed(1)}s buffered: ${reason}`,
+        trigger: reason,
+        nextStep: 'Refreshing URL registry silently and calling player.retryStreaming()',
+        data: { attempt, bufferedAhead }
+      })
+
+      try {
+        await window.api.refreshManifest(videoId).catch(() => false)
+        if (disposed || isRecoveringRef.current) return false
+        const retried = player.retryStreaming()
+        if (retried) {
+          markNetworkActivity()
+          recoverySuccessTimeRef.current = Date.now()
+          recoveryResumePosRef.current = video.currentTime
+          appendPlayerDebugLog({
+            level: 'INFO',
+            subsystem: 'RECOVERY',
+            action: 'BACKGROUND_HEAL_SUCCESS',
+            message: `Background heal resumed Shaka streaming silently (${bufferedAhead.toFixed(1)}s buffer preserved)`,
+            trigger: 'player.retryStreaming() returned true'
+          })
+          return true
+        }
+        return false
+      } catch {
+        return false
+      } finally {
+        bgHealInFlight = false
+      }
+    }
+    backgroundHealRef.current = backgroundHeal
+
+    const recoverPlayback = async (
+      reason: string,
+      opts: { skipBackgroundRetry?: boolean } = {}
+    ): Promise<void> => {
+      if (disposed) return
+      if (!isOnlineRef.current) {
+        setStatusText('Offline — waiting for connection…')
+        return
+      }
       if (retryTimer) {
         clearTimeout(retryTimer)
         retryTimer = null
@@ -1049,68 +1149,79 @@ export function useShakaPlayer({
         return
       }
 
-      if (recoveryCount.current >= 3) {
-        const switched = await tryProgressiveFallback(video.currentTime || startPosition)
-        if (!switched) failPermanently(reason)
+      // If we still have healthy buffered video ahead, try silent background
+      // healing first instead of tearing down Shaka and wiping the buffer.
+      if (!opts.skipBackgroundRetry && !progressiveActiveRef.current && readBufferedAhead() > 3) {
+        const healed = await backgroundHeal(reason)
+        if (healed) return
+      }
+
+      if (!recoveryBudgetRef.current.canReload()) {
+        await attemptFallbackOrFail(video.currentTime || startPosition, reason)
         return
       }
 
+      const myGen = ++recoveryGenRef.current
       isRecoveringRef.current = true
       recoveryActiveRef.current = true
-      recoveryCount.current += 1
-      const attempt = recoveryCount.current
-      lastRecoveryRef.current = Date.now()
+      const attempt = recoveryBudgetRef.current.recordReload()
+      const maxAttempts = recoveryBudgetRef.current.maxReloads
       const resumeAt = video.currentTime
-      lastRecoveryPosRef.current = resumeAt
 
-      const startAt =
-        !player.isLive() && Number.isFinite(resumeAt) && resumeAt > 0.5 ? resumeAt : undefined
+      const startAt = clampResumePosition(resumeAt, video.duration || 0, player.isLive() || liveRef.current)
       setBusy(true)
 
       const statusMsg =
         attempt === 1
-          ? 'Playback stalled — refreshing stream (attempt 1 of 3)…'
+          ? `Refreshing stream (attempt 1 of ${maxAttempts})…`
           : attempt === 2
-            ? 'Playback stalled — fetching fresh stream URLs (attempt 2 of 3)…'
-            : 'Playback stalled — reinitializing stream (attempt 3 of 3)…'
+            ? `Fetching fresh stream URLs (attempt 2 of ${maxAttempts})…`
+            : `Reinitializing stream (attempt ${attempt} of ${maxAttempts})…`
 
       setStatusText(statusMsg)
-      onOsd?.(`Recovering playback (${attempt}/3)…`, 'refresh')
+      onOsdRef.current?.(`Recovering playback (${attempt}/${maxAttempts})…`, 'refresh')
 
       appendPlayerDebugLog({
         level: 'WARN',
         subsystem: 'RECOVERY',
         action: 'RECOVERY_START',
-        message: `Initiating automatic recovery (attempt ${attempt}/3) due to: ${reason}`,
+        message: `Initiating stream reload (attempt ${attempt}/${maxAttempts}) due to: ${reason}`,
         trigger: reason,
         nextStep: 'Requesting fresh CDN manifest from main process and reloading Shaka player',
-        data: { attempt, maxAttempts: 3, resumeAt, startAt, isLive: player.isLive() }
+        data: { attempt, maxAttempts, resumeAt, startAt, isLive: player.isLive() || liveRef.current }
       })
 
       try {
         let recoveryTimer: ReturnType<typeof setTimeout> | null = null
         const timeoutPromise = new Promise<never>((_, reject) => {
-          recoveryTimer = setTimeout(
-            () => reject(new Error('Stream recovery timed out after 15s')),
-            15_000
-          )
+          recoveryTimer = setTimeout(() => {
+            // Bump generation so the timed-out inner work stops before mutating player state.
+            if (recoveryGenRef.current === myGen) {
+              recoveryGenRef.current += 1
+            }
+            reject(new Error('Stream recovery timed out after 25s'))
+          }, 25_000)
         })
 
         try {
           await Promise.race([
             (async () => {
+              // Refresh manifest BEFORE detaching progressive fallback so a failed
+              // refresh never leaves a blank video element.
+              await window.api.refreshManifest(videoId)
+              if (disposed || recoveryGenRef.current !== myGen) return
+
               if (progressiveActiveRef.current) {
                 progressiveActiveRef.current = false
                 progressiveTriedRef.current = false
                 video.removeAttribute('src')
+                video.load()
                 await player.attach(video)
+                if (disposed || recoveryGenRef.current !== myGen) return
               }
-              // Request fresh manifest with newly signed CDN URLs from main process
-              await window.api.refreshManifest(videoId)
-              if (disposed) return
 
               const sep = manifestUrl.includes('?') ? '&' : '?'
-              const reloadStartAt = player.isLive() ? -2 : startAt
+              const reloadStartAt = (player.isLive() || liveRef.current) ? -2 : startAt
               await player.load(`${manifestUrl}${sep}_t=${Date.now()}`, reloadStartAt)
             })(),
             timeoutPromise
@@ -1118,20 +1229,17 @@ export function useShakaPlayer({
         } finally {
           if (recoveryTimer) clearTimeout(recoveryTimer)
         }
-        if (disposed) return
+        if (disposed || recoveryGenRef.current !== myGen) return
 
         appendPlayerDebugLog({
           level: 'INFO',
           subsystem: 'RECOVERY',
           action: 'RECOVERY_LOAD_SUCCESS',
-          message: `Shaka player re-loaded fresh manifest successfully (attempt ${attempt}/3)`,
+          message: `Shaka player re-loaded fresh manifest successfully (attempt ${attempt}/${maxAttempts})`,
           trigger: 'player.load resolved',
           nextStep: 'Reapplying audio tracks, quality selections, and playhead position',
           data: { attempt, resumeAt }
         })
-
-        reapplyAudioAfterLoad()
-        await reapplyCaptionsAfterLoad()
 
         const freshTracks = player.getVariantTracks()
         setVariantTracks(freshTracks)
@@ -1143,6 +1251,11 @@ export function useShakaPlayer({
           preferredQuality: preferredQualityRef.current,
           pickVariant
         })
+        // Re-apply audio language AFTER applyTrackPreferences (selectVariantTrack
+        // copies the variant's audio language onto Shaka's adaptation criteria).
+        reapplyAudioAfterLoad()
+        await reapplyCaptionsAfterLoad()
+        if (disposed || recoveryGenRef.current !== myGen) return
 
         try {
           if (player.isLive()) {
@@ -1151,8 +1264,9 @@ export function useShakaPlayer({
             video.currentTime = liveEdge
           } else {
             const end = player.seekRange().end || video.duration || 0
-            if (Number.isFinite(resumeAt) && resumeAt > 0.5 && (!end || resumeAt < end - 1)) {
-              video.currentTime = resumeAt
+            const clamped = clampResumePosition(resumeAt, end, false)
+            if (clamped !== undefined) {
+              video.currentTime = clamped
             }
           }
         } catch {
@@ -1160,6 +1274,7 @@ export function useShakaPlayer({
         }
 
         lastProgressRef.current = { t: video.currentTime, at: Date.now() }
+        markNetworkActivity()
         setBusy(false)
         setStatusText('')
         setErrorMsg('')
@@ -1175,6 +1290,7 @@ export function useShakaPlayer({
 
         if (
           !disposed &&
+          recoveryGenRef.current === myGen &&
           !player.isLive() &&
           Number.isFinite(resumeAt) &&
           resumeAt > 0.5 &&
@@ -1195,87 +1311,87 @@ export function useShakaPlayer({
           level: 'INFO',
           subsystem: 'RECOVERY',
           action: 'RECOVERY_SUCCESS',
-          message: `Stream recovery attempt ${attempt}/3 completed successfully at ${video.currentTime.toFixed(2)}s`,
+          message: `Stream reload attempt ${attempt}/${maxAttempts} completed at ${video.currentTime.toFixed(2)}s`,
           trigger: 'Playback resumed',
-          nextStep: 'Monitoring for sustained forward playback progress (>=3s)',
+          nextStep: 'Monitoring for sustained forward playback progress (>=5s)',
           data: { attempt, targetPosition: resumeAt, actualPosition: video.currentTime }
         })
       } catch (err) {
         recoveryActiveRef.current = false
         if (disposed) return
         const rawErr = (err as Error)?.stack || String(err)
+        const exhausted = !recoveryBudgetRef.current.canReload()
+        const backoffMs = Math.min(6_000, 1_500 * 2 ** Math.max(0, attempt - 1))
         appendPlayerDebugLog({
           level: 'ERROR',
           subsystem: 'RECOVERY',
           action: 'RECOVERY_FAIL',
-          message: `Recovery attempt ${attempt}/3 failed: ${(err as Error)?.message || String(err)}`,
+          message: `Recovery attempt ${attempt}/${maxAttempts} failed: ${(err as Error)?.message || String(err)}`,
           trigger: 'Error in recoverPlayback promise',
-          nextStep: recoveryCount.current >= 3 ? 'Exhausted attempts -> fail permanently' : 'Scheduling retry in 1500ms',
+          nextStep: exhausted ? 'Exhausted reload budget -> fallback/fail' : `Scheduling retry in ${backoffMs}ms`,
           rawError: rawErr,
           data: { attempt, error: String(err) }
         })
-        if (recoveryCount.current >= 3) {
-          const switched = await tryProgressiveFallback(resumeAt)
-          if (!switched) failPermanently(err)
+        if (exhausted) {
+          await attemptFallbackOrFail(resumeAt, err)
         } else {
-          setStatusText(`Recovery attempt ${attempt} of 3 failed — retrying…`)
+          setStatusText(`Recovery attempt ${attempt} of ${maxAttempts} failed — retrying…`)
           retryPending = true
           if (retryTimer) clearTimeout(retryTimer)
           retryTimer = setTimeout(() => {
             retryTimer = null
             retryPending = false
-            if (!disposed && statusRef.current !== 'error') {
-              void recoverPlayback(reason)
+            if (!disposed && statusRef.current !== 'error' && isOnlineRef.current) {
+              void recoverPlayback(reason, { skipBackgroundRetry: true })
             }
-          }, 1500)
+          }, backoffMs)
         }
       } finally {
-        isRecoveringRef.current = false
+        if (recoveryGenRef.current === myGen || !isRecoveringRef.current) {
+          isRecoveringRef.current = false
+        }
       }
     }
     recoverPlaybackRef.current = recoverPlayback
     failPermanentlyRef.current = failPermanently
 
     const onPlayerError = (event: Event): void => {
+      if (disposed) return
       const errObj =
         (event as unknown as { detail?: unknown; error?: unknown }).detail ??
         (event as unknown as { error?: unknown }).error ??
         event
-      const detail = errObj as { message?: string; severity?: number; code?: number }
-      // Shaka raises LOAD_INTERRUPTED for *every* `player.load()` we issue
-      // ourselves — our own recovery path, and the initial-retry path below.
-      // It means "the load you cancelled lost a race", not "the stream is
-      // broken", so surfacing it would flash an error on every successful
-      // recovery.
-      if (detail?.code === CODE_LOAD_INTERRUPTED) return
-      // Text track (subtitles) errors must NEVER disrupt video playback or trigger recoverPlayback!
-      const errRecord = errObj as Record<string, unknown>
-      const isTextError =
-        errRecord?.category === 4 /* shaka.util.Error.Category.TEXT */ ||
-        (errRecord?.category === 1 /* NETWORK */ && (Array.isArray(errRecord?.data) && (errRecord.data[2] === 3 || errRecord.data[1] === 3))) ||
-        (typeof detail?.message === 'string' && detail.message.toLowerCase().includes('text'))
+      const classified = classifyShakaError(errObj, liveRef.current)
+      const detail = errObj as { message?: string; code?: number }
 
-      if (isTextError) {
+      if (classified.kind === 'load_interrupted') return
+
+      if (classified.kind === 'text_nonfatal') {
         console.warn('[player] non-fatal text track error ignored to protect playback:', detail)
         appendPlayerDebugLog({
           level: 'WARN',
           subsystem: 'SHAKA',
           action: 'TEXT_TRACK_ERROR',
-          message: `Text track error ignored to protect playback: ${detail?.message || 'Text error'}`,
-          trigger: 'shaka.Player "error" event (category TEXT/NETWORK text)',
-          nextStep: 'Leaving video playing; resetting subtitle selection'
+          message: `Subtitle track error ignored to protect playback: ${detail?.message || 'Text error'}`,
+          trigger: 'shaka.Player "error" event (Category.TEXT === 2)',
+          nextStep: 'Leaving video playing; resetting subtitle spinner'
         })
-        onOsd?.('Subtitles unavailable', 'captions')
+        onOsdRef.current?.('Subtitles unavailable', 'captions')
         setCaptionsLoading(false)
         return
       }
 
-      console.error('[player-shaka-error]', detail)
-
-      const isRecoverable =
-        detail?.code == null ||
-        RECOVERABLE_CODES.has(detail.code) ||
-        (liveRef.current && LIVE_RECOVERABLE_CODES.has(detail.code))
+      const bufferedAhead = readBufferedAhead()
+      const tier = selectRecoveryTier({
+        classified,
+        bufferedAheadSec: bufferedAhead,
+        isOnline: isOnlineRef.current,
+        isPlaying: !video.paused && !video.ended,
+        backgroundRetriesUsed: recoveryBudgetRef.current.getBackgroundCount(),
+        reloadsUsed: recoveryBudgetRef.current.getReloadCount(),
+        maxBackgroundRetries: recoveryBudgetRef.current.maxBackgroundRetries,
+        maxReloads: recoveryBudgetRef.current.maxReloads
+      })
 
       const rawErr =
         typeof errObj === 'object' && errObj !== null
@@ -1283,54 +1399,51 @@ export function useShakaPlayer({
           : String(errObj)
 
       appendPlayerDebugLog({
-        level: (detail?.severity ?? 2) < 2 ? 'WARN' : 'ERROR',
+        level: classified.severity < 2 ? 'WARN' : 'ERROR',
         subsystem: 'SHAKA',
         action: 'PLAYER_ERROR',
-        message: `Shaka player error code ${detail?.code ?? 'unknown'}: ${detail?.message || 'Media/network failure'}`,
+        message: `Shaka error [${classified.kind}] code=${classified.code ?? 'unknown'}${classified.httpStatus ? ` HTTP ${classified.httpStatus}` : ''}: ${detail?.message || 'Media/network failure'}`,
         trigger: 'shaka.Player "error" event',
-        nextStep:
-          (detail?.severity ?? 2) < 2
-            ? 'Non-critical error (severity < 2), ignoring or buffering'
-            : !isRecoverable
-              ? 'Unrecoverable error code -> failPermanently'
-              : !video.paused && !video.ended && video.readyState >= 3
-                ? 'Active playback detected -> background recoverPlayback'
-                : 'Triggering recoverPlayback',
+        nextStep: `Escalator selected tier="${tier}" (bufferedAhead=${bufferedAhead.toFixed(1)}s, online=${isOnlineRef.current})`,
         rawError: rawErr,
         data: {
-          code: detail?.code,
-          severity: detail?.severity,
-          category: (errObj as Record<string, unknown>)?.category,
-          isRecoverable
+          kind: classified.kind,
+          code: classified.code,
+          httpStatus: classified.httpStatus,
+          severity: classified.severity,
+          category: classified.category,
+          bufferedAhead,
+          tier
         }
       })
 
-      if ((detail?.severity ?? 2) < 2) {
-        if (statusRef.current === 'ready' && !playingRef.current) {
+      if (classified.severity < 2 && classified.kind !== 'manifest_changed') {
+        if (statusRef.current === 'ready' && !playingRef.current && bufferedAhead < 1) {
           setBusy(true)
           setStatusText('Buffering…')
         }
         return
       }
 
-      if (!isRecoverable || recoveryCount.current >= 3) {
-        failPermanently(detail)
+      if (!isOnlineRef.current) {
+        setStatusText('Offline — waiting for connection…')
         return
       }
 
-      if (isRecoveringRef.current || recoveryActiveRef.current) {
+      if (tier === 'ignore') return
+      if (tier === 'fallback_or_fail') {
+        void attemptFallbackOrFail(video.currentTime || startPosition, errObj)
         return
       }
-
-      // If video is currently actively playing smoothly (readyState >= 3, not paused):
-      // A transient Shaka error (e.g. on a parallel segment download) must NOT block the screen!
-      if (!video.paused && !video.ended && video.readyState >= 3) {
-        console.warn('[player] non-fatal player error during active playback, attempting background recovery:', detail)
-        void recoverPlayback(`error ${detail?.code ?? 'unknown'}`)
+      if (tier === 'background_retry') {
+        void backgroundHeal(`${classified.kind} (${classified.httpStatus ?? classified.code ?? 'err'})`)
         return
       }
-
-      void recoverPlayback(`error ${detail?.code ?? 'unknown'}`)
+      if (isRecoveringRef.current || recoveryActiveRef.current) return
+      void recoverPlayback(
+        `${classified.kind} (${classified.httpStatus ?? classified.code ?? 'err'})`,
+        { skipBackgroundRetry: classified.skipBackgroundRetry }
+      )
     }
     player.addEventListener('error', onPlayerError)
 
@@ -1341,29 +1454,53 @@ export function useShakaPlayer({
         clearTimeout(bufferingTimer)
         bufferingTimer = null
       }
+      bufferingStartAt = 0
     }
 
-    const startBufferingWatchdog = (): void => {
-      clearBufferingWatchdog()
+    const scheduleBufferingCheck = (): void => {
+      if (bufferingTimer) clearTimeout(bufferingTimer)
       if (disposed || scrubbingRef.current || isRecoveringRef.current || recoveryActiveRef.current) return
+      if (!bufferingStartAt) bufferingStartAt = Date.now()
       bufferingTimer = setTimeout(() => {
         bufferingTimer = null
         if (disposed || scrubbingRef.current || isRecoveringRef.current || recoveryActiveRef.current) return
-        if (recoveryCount.current >= 3) {
-          failPermanently('buffering stall after 3 recovery attempts')
+        const now = Date.now()
+        const elapsedMs = now - bufferingStartAt
+        const elapsedNetMs = now - lastNetworkActivityRef.current
+        const shouldFire = shouldTriggerStallWatchdog({
+          kind: 'buffering',
+          paused: video.paused,
+          ended: video.ended,
+          scrubbing: scrubbingRef.current,
+          isOnline: isOnlineRef.current,
+          isRecovering: isRecoveringRef.current || recoveryActiveRef.current,
+          elapsedMs,
+          elapsedSinceNetworkActivityMs: elapsedNetMs,
+          isLive: liveRef.current
+        })
+        if (!shouldFire) {
+          if (isOnlineRef.current && elapsedMs >= 6_000) {
+            setStatusText('Slow connection — still loading…')
+          } else if (!isOnlineRef.current) {
+            setStatusText('Offline — waiting for connection…')
+          }
+          scheduleBufferingCheck()
           return
         }
-        console.warn('[player] buffering stall detected, initiating recovery')
+        if (!recoveryBudgetRef.current.canReload()) {
+          void attemptFallbackOrFail(video.currentTime || startPosition, 'buffering stall after recovery attempts exhausted')
+          return
+        }
         appendPlayerDebugLog({
           level: 'WARN',
           subsystem: 'WATCHDOG',
           action: 'BUFFERING_STALL',
-          message: 'Buffering stall watchdog fired after 8s of unprogressed buffering',
-          trigger: 'bufferingTimer (8000ms threshold reached)',
-          nextStep: 'Invoking recoverPlayback("buffering stall")'
+          message: `Buffering stall watchdog fired after ${(elapsedMs / 1000).toFixed(1)}s (no network bytes for ${(elapsedNetMs / 1000).toFixed(1)}s)`,
+          trigger: 'Progress-aware buffering watchdog',
+          nextStep: 'Invoking tiered stream recovery'
         })
         void recoverPlayback('buffering stall')
-      }, 8000)
+      }, 2_000)
     }
 
     const onShakaBuffering = (event: Event): void => {
@@ -1375,12 +1512,18 @@ export function useShakaPlayer({
         action: isBuffering ? 'BUFFERING_START' : 'BUFFERING_END',
         message: isBuffering ? 'Shaka player entered buffering state' : 'Shaka player exited buffering state',
         trigger: 'shaka.Player "buffering" event',
-        nextStep: isBuffering ? 'Arming 8s buffering stall watchdog' : 'Clearing buffering stall watchdog'
+        nextStep: isBuffering ? 'Arming progress-aware buffering watchdog' : 'Clearing buffering watchdog'
       })
       if (isBuffering) {
         setBusy(true)
-        setStatusText((prev) => (prev === '' || prev === 'Buffering…' ? 'Buffering…' : prev))
-        startBufferingWatchdog()
+        setStatusText((prev) =>
+          prev === '' || prev === 'Buffering…'
+            ? isOnlineRef.current
+              ? 'Buffering…'
+              : 'Offline — waiting for connection…'
+            : prev
+        )
+        scheduleBufferingCheck()
       } else {
         clearBufferingWatchdog()
         if (!scrubbingRef.current) {
@@ -1393,10 +1536,49 @@ export function useShakaPlayer({
     video.addEventListener('playing', clearBufferingWatchdog)
     video.addEventListener('pause', clearBufferingWatchdog)
 
+    const onOffline = (): void => {
+      isOnlineRef.current = false
+      if (disposed) return
+      appendPlayerDebugLog({
+        level: 'WARN',
+        subsystem: 'MEDIA',
+        action: 'NETWORK_OFFLINE',
+        message: 'Network went offline — pausing recovery budget while buffered media plays',
+        trigger: 'window offline event'
+      })
+      setStatusText((prev) => (readBufferedAhead() > 2 ? prev : 'Offline — waiting for connection…'))
+    }
+    const onOnline = (): void => {
+      isOnlineRef.current = true
+      if (disposed) return
+      markNetworkActivity()
+      lastProgressRef.current = { t: video.currentTime, at: Date.now() }
+      appendPlayerDebugLog({
+        level: 'INFO',
+        subsystem: 'MEDIA',
+        action: 'NETWORK_ONLINE',
+        message: 'Network connection restored — resuming stream prefetching',
+        trigger: 'window online event',
+        data: { status: statusRef.current, bufferedAhead: readBufferedAhead() }
+      })
+      if (statusRef.current === 'error') {
+        recoveryBudgetRef.current.reset()
+        void recoverPlayback('connection restored', { skipBackgroundRetry: true })
+      } else if (!progressiveActiveRef.current) {
+        const retried = player.retryStreaming()
+        if (!retried && readBufferedAhead() < 2) {
+          void recoverPlayback('connection restored')
+        }
+      }
+    }
+    window.addEventListener('offline', onOffline)
+    window.addEventListener('online', onOnline)
+
     const onAudioMaybeChanged = (): void => {
       if (!disposed) reconcileAudioSelection()
     }
     const onAdaptation = (): void => {
+      markNetworkActivity()
       appendPlayerDebugLog({
         level: 'DEBUG',
         subsystem: 'SHAKA',
@@ -1410,7 +1592,25 @@ export function useShakaPlayer({
     player.addEventListener('audiotrackschanged', onAudioMaybeChanged)
     player.addEventListener('adaptation', onAdaptation)
 
-    const config = buildShakaPlayerConfig(isLive, defaultLangRef.current)
+    const onStreamingFailure = (error: shaka.util.Error): void => {
+      if (disposed || !isOnlineRef.current) return
+      const classified = classifyShakaError(error, liveRef.current)
+      if (classified.kind === 'load_interrupted' || classified.kind === 'text_nonfatal') return
+      const bufferedAhead = readBufferedAhead()
+      appendPlayerDebugLog({
+        level: 'WARN',
+        subsystem: 'SHAKA',
+        action: 'STREAMING_FAILURE_CALLBACK',
+        message: `Shaka streaming.failureCallback invoked [${classified.kind}] (bufferedAhead=${bufferedAhead.toFixed(1)}s)`,
+        trigger: 'Shaka StreamingEngine failureCallback',
+        data: { kind: classified.kind, code: classified.code, httpStatus: classified.httpStatus, bufferedAhead }
+      })
+      if (bufferedAhead > 3 && !classified.skipBackgroundRetry && recoveryBudgetRef.current.canBackgroundRetry()) {
+        void backgroundHeal(`failureCallback ${classified.kind}`)
+      }
+    }
+
+    const config = buildShakaPlayerConfig(isLive, defaultLangRef.current, onStreamingFailure)
 
     let proxyBase = ''
     try {
@@ -1422,7 +1622,42 @@ export function useShakaPlayer({
     const requestFilter = createProxyRequestFilter(proxyBase)
     player.getNetworkingEngine()?.registerRequestFilter(requestFilter)
 
-    const responseFilter = createRangeResponseFilter()
+    const onDownloadActivity = (): void => {
+      markNetworkActivity()
+    }
+
+    // Intercept non-2xx dead-URL failures (`409 manifest-changed`, `403`, `410`)
+    // on the FIRST failed attempt instead of waiting through Shaka's 4× backoff
+    // (SmartTube lesson — MediaProxy has already attempted PO + URL refresh).
+    const onDownloadFailed = (event: Event): void => {
+      if (disposed || !isOnlineRef.current) return
+      const errObj = (event as unknown as { error?: unknown }).error
+      if (!errObj) return
+      const classified = classifyShakaError(errObj, liveRef.current)
+      if (classified.kind !== 'manifest_changed' && classified.kind !== 'auth_or_expired') {
+        return
+      }
+      if (isRecoveringRef.current || recoveryActiveRef.current) return
+      appendPlayerDebugLog({
+        level: 'WARN',
+        subsystem: 'RECOVERY',
+        action: 'FAST_SHORT_CIRCUIT',
+        message: `Intercepted ${classified.kind} (HTTP ${classified.httpStatus ?? '?'}) on first attempt — skipping dead-URL retries`,
+        trigger: 'shaka.Player "downloadfailed" event',
+        nextStep: 'Reloading fresh manifest while preserving playback position'
+      })
+      void recoverPlayback(`${classified.kind} (HTTP ${classified.httpStatus ?? '?'})`, {
+        skipBackgroundRetry: true
+      })
+    }
+
+    player.addEventListener('downloadheadersreceived', onDownloadActivity)
+    player.addEventListener('downloadcompleted', onDownloadActivity)
+    player.addEventListener('downloadfailed', onDownloadFailed)
+
+    const responseFilter = createRangeResponseFilter({
+      onNetworkActivity: markNetworkActivity
+    })
     player.getNetworkingEngine()?.registerResponseFilter(responseFilter)
 
     void (async () => {
@@ -1502,7 +1737,7 @@ export function useShakaPlayer({
         await reapplyCaptionsAfterLoad()
         if (disposed) return
 
-        if (alwaysShowCaptions && player.getTextTracks().length > 0) {
+        if (alwaysShowCaptionsRef.current && player.getTextTracks().length > 0) {
           const first = player.getTextTracks()[0]
           player.selectTextTrack(first)
           setActiveTextId(first.id)
@@ -1510,9 +1745,11 @@ export function useShakaPlayer({
           activeTextLangRef.current = first.language
         }
 
-        video.preservesPitch = preservePitch
-        video.playbackRate = safeInitialSpeed
-        video.volume = Math.min(1, Math.max(0, initialVolume))
+        video.preservesPitch = preservePitchRef.current
+        video.playbackRate = initialSpeedRef.current
+        if (video.dataset.vfAudioGraph !== '1') {
+          video.volume = Math.min(1, Math.max(0, initialVolumeRef.current))
+        }
 
         const dur = video.duration
         if (isLiveStream) {
@@ -1594,7 +1831,8 @@ export function useShakaPlayer({
         setBusy(false)
         setStatusText('')
         lastProgressRef.current = { t: video.currentTime, at: Date.now() }
-        if (autoplay) {
+        markNetworkActivity()
+        if (autoplayRef.current) {
           try {
             await video.play()
           } catch {
@@ -1621,18 +1859,35 @@ export function useShakaPlayer({
 
     return () => {
       disposed = true
+      recoveryGenRef.current += 1
       if (retryTimer) clearTimeout(retryTimer)
       clearBufferingWatchdog()
+      window.removeEventListener('offline', onOffline)
+      window.removeEventListener('online', onOnline)
       video.removeEventListener('playing', clearBufferingWatchdog)
       video.removeEventListener('pause', clearBufferingWatchdog)
       recoverPlaybackRef.current = null
+      backgroundHealRef.current = null
       failPermanentlyRef.current = null
       player.removeEventListener('error', onPlayerError)
       player.removeEventListener('buffering', onShakaBuffering)
       player.removeEventListener('audiotrackschanged', onAudioMaybeChanged)
       player.removeEventListener('adaptation', onAdaptation)
+      player.removeEventListener('downloadheadersreceived', onDownloadActivity)
+      player.removeEventListener('downloadcompleted', onDownloadActivity)
+      player.removeEventListener('downloadfailed', onDownloadFailed)
       player.getNetworkingEngine()?.unregisterRequestFilter(requestFilter)
       player.getNetworkingEngine()?.unregisterResponseFilter(responseFilter)
+      if (progressiveActiveRef.current) {
+        try {
+          video.pause()
+          video.removeAttribute('src')
+          video.load()
+        } catch {
+          /* ignore */
+        }
+        progressiveActiveRef.current = false
+      }
       playerRef.current = null
       void player.destroy().catch(() => undefined)
     }
@@ -1657,16 +1912,13 @@ export function useShakaPlayer({
   useEffect(() => {
     if (!live) return
     const id = window.setInterval(() => {
+      if (document.hidden || scrubbingRef.current) return
       const player = playerRef.current
       const video = videoRef.current
       if (!player || !video) return
       const range = player.seekRange()
       if (range.end <= range.start) return
       setLiveWindow(range)
-      // The window slid past the playhead (paused too long, a long stall, or a
-      // rate change). `returnToEndOfLiveWindowWhenOutside` normally handles
-      // this, but it only nudges the playhead forward — it does not resync the
-      // clock when the position has already aged out, so do it explicitly.
       if (video.currentTime < range.start - 0.5) {
         const liveEdge = Math.max(range.start, range.end - 2)
         video.currentTime = liveEdge
@@ -1675,19 +1927,34 @@ export function useShakaPlayer({
       }
     }, 500)
     return () => window.clearInterval(id)
-  }, [live])
+  }, [live, scrubbingRef, videoRef])
+
+  const handleSlowConnection = useCallback((active: boolean) => {
+    setStatusText((prev) => {
+      if (active && (prev === '' || prev === 'Buffering…' || prev === 'Slow connection — still loading…')) {
+        return 'Slow connection — still loading…'
+      }
+      if (!active && prev === 'Slow connection — still loading…') {
+        return ''
+      }
+      return prev
+    })
+  }, [])
 
   usePlaybackWatchdog({
     videoRef,
     scrubbingRef,
     videoId,
     manifestUrl,
+    isLiveRef: liveRef,
     statusRef,
     isRecoveringRef,
     recoveryActiveRef,
-    recoveryCountRef: recoveryCount,
-    lastRecoveryRef,
+    recoveryBudgetRef,
     lastProgressRef,
+    lastNetworkActivityRef,
+    isOnlineRef,
+    onSlowConnection: handleSlowConnection,
     recoverPlaybackRef
   })
 
@@ -1697,6 +1964,7 @@ export function useShakaPlayer({
     if (!video) return
 
     const collectBuffered = (): void => {
+      lastNetworkActivityRef.current = Date.now()
       const ranges: [number, number][] = []
       for (let i = 0; i < video.buffered.length; i++) {
         ranges.push([video.buffered.start(i), video.buffered.end(i)])
@@ -1705,8 +1973,11 @@ export function useShakaPlayer({
     }
 
     const onTime = (): void => {
+      const budget = recoveryBudgetRef.current
+      const hasRecoveryHistory = budget.getReloadCount() > 0 || budget.getBackgroundCount() > 0
+
       // Auto-recover if video is genuinely advancing (>1s) despite an earlier cleared error:
-      if (statusRef.current === 'error' && recoveryCount.current === 0 && !video.paused && !video.ended) {
+      if (statusRef.current === 'error' && !hasRecoveryHistory && !video.paused && !video.ended) {
         const deltaFromProgress = Math.abs(video.currentTime - lastProgressRef.current.t)
         if (deltaFromProgress > 1.0) {
           console.log('[player] playback auto-recovered, clearing error overlay')
@@ -1718,9 +1989,9 @@ export function useShakaPlayer({
           setStatusText('')
         }
       }
-      // If video has made sustained progress (>=3s forward past the recovery resume point), reset recovery attempts counter
+      // If video has made sustained forward progress (>=5s), reset the recovery budget.
       if (
-        recoveryCount.current > 0 &&
+        hasRecoveryHistory &&
         !isRecoveringRef.current &&
         !recoveryActiveRef.current &&
         recoverySuccessTimeRef.current > 0 &&
@@ -1733,24 +2004,53 @@ export function useShakaPlayer({
         const forwardProgress = video.currentTime - recoveryResumePosRef.current
         const isLiveStream = playerRef.current?.isLive() ?? liveRef.current
         const hasSustained = isLiveStream
-          ? elapsedSinceSuccess >= 4000
-          : forwardProgress >= 3.0 && elapsedSinceSuccess >= 3000
+          ? elapsedSinceSuccess >= 5000
+          : forwardProgress >= 5.0 && elapsedSinceSuccess >= 4000
 
         if (hasSustained) {
-          console.log('[player] sustained playback confirmed (>3s), resetting recovery attempts counter')
           appendPlayerDebugLog({
             level: 'INFO',
             subsystem: 'RECOVERY',
             action: 'SUSTAINED_PROGRESS',
-            message: `Sustained playback confirmed (advanced ${forwardProgress.toFixed(1)}s over ${(elapsedSinceSuccess / 1000).toFixed(1)}s). Reset recovery count to 0.`,
+            message: `Sustained playback confirmed (advanced ${forwardProgress.toFixed(1)}s over ${(elapsedSinceSuccess / 1000).toFixed(1)}s). Resetting recovery budget.`,
             trigger: 'timeupdate progress check',
             nextStep: 'Continuing normal playback',
-            data: { attempts: recoveryCount.current, forwardProgress, elapsedSinceSuccess }
+            data: {
+              reloads: budget.getReloadCount(),
+              bgRetries: budget.getBackgroundCount(),
+              forwardProgress,
+              elapsedSinceSuccess
+            }
           })
-          recoveryCount.current = 0
+          budget.reset()
           recoverySuccessTimeRef.current = 0
           recoveryResumePosRef.current = 0
-          onOsd?.('Playback restored', 'play')
+          onOsdRef.current?.('Playback restored', 'play')
+        }
+      }
+
+      // Proactive low-buffer health check: if VOD buffer shrinks below 10s while
+      // no bytes have arrived for > 12s and we are online, quietly nudge background heal.
+      if (
+        !liveRef.current &&
+        !video.paused &&
+        !video.ended &&
+        !progressiveActiveRef.current &&
+        isOnlineRef.current &&
+        !isRecoveringRef.current &&
+        !recoveryActiveRef.current &&
+        Date.now() - lastNetworkActivityRef.current > 12_000 &&
+        Date.now() - budget.getLastRecoveryAt() > budget.getCooldownMs()
+      ) {
+        const ranges: [number, number][] = []
+        for (let i = 0; i < video.buffered.length; i++) {
+          ranges.push([video.buffered.start(i), video.buffered.end(i)])
+        }
+        const ahead = getBufferedAheadSeconds(ranges, video.currentTime)
+        const dur = video.duration
+        const nearEnd = Number.isFinite(dur) && dur > 0 && dur - video.currentTime <= PROACTIVE_PRELOAD_WARN_SEC + 2
+        if (!nearEnd && ahead > 3 && ahead < PROACTIVE_PRELOAD_WARN_SEC && budget.canBackgroundRetry()) {
+          void backgroundHealRef.current?.(`low buffer headroom (${ahead.toFixed(1)}s) with stalled preload`)
         }
       }
 
@@ -1761,16 +2061,11 @@ export function useShakaPlayer({
         setDuration(dur)
       }
       maybeSkip(video.currentTime)
-      if (statusRef.current === 'ready' && !scrubbingRef.current && !video.seeking && (video.readyState >= 3 || !video.paused)) {
+      if (statusRef.current === 'ready' && !scrubbingRef.current && !video.seeking && video.readyState >= 3) {
         setBusy(false)
         setStatusText('')
       }
       const now = Date.now()
-      // A live position is a timestamp on a timeline that keeps moving, so there
-      // is nothing meaningful to hand upwards: resuming "where I left off" on a
-      // broadcast that is still running would land in the wrong place. Skipping
-      // the report also keeps `Infinity` — what `video.duration` reports while
-      // live — out of the history and media-session writers.
       if (liveRef.current) return
       if (now - lastReportRef.current > 2000) {
         lastReportRef.current = now
@@ -1779,7 +2074,8 @@ export function useShakaPlayer({
     }
     const onPlay = (): void => {
       setPlaying(true)
-      if (statusRef.current === 'error' && recoveryCount.current === 0) {
+      const budget = recoveryBudgetRef.current
+      if (statusRef.current === 'error' && budget.getReloadCount() === 0) {
         setStatus('ready')
         setErrorMsg('')
         setErrorTitle('')
@@ -1791,6 +2087,7 @@ export function useShakaPlayer({
       }
     }
     const onPause = (): void => {
+      clearSeekWatchdog()
       setPlaying(false)
       if (!liveRef.current && video.currentTime > 0) {
         lastReportRef.current = Date.now()
@@ -1802,51 +2099,70 @@ export function useShakaPlayer({
       }
     }
     const onWaiting = (): void => {
+      clearSeekWatchdog()
       if (statusRef.current === 'ready' && !scrubbingRef.current) {
         setBusy(true)
-        setStatusText('Buffering…')
+        setStatusText(isOnlineRef.current ? 'Buffering…' : 'Offline — waiting for connection…')
       }
     }
     let seekStallTimer: ReturnType<typeof setTimeout> | null = null
+    let seekStartAt = 0
 
     const clearSeekWatchdog = (): void => {
       if (seekStallTimer) {
         clearTimeout(seekStallTimer)
         seekStallTimer = null
       }
+      seekStartAt = 0
     }
 
-    const startSeekWatchdog = (): void => {
-      clearSeekWatchdog()
+    const scheduleSeekWatchdog = (): void => {
+      if (seekStallTimer) clearTimeout(seekStallTimer)
       if (scrubbingRef.current || isRecoveringRef.current || recoveryActiveRef.current) return
+      if (!seekStartAt) seekStartAt = Date.now()
       seekStallTimer = setTimeout(() => {
         seekStallTimer = null
         if (scrubbingRef.current || isRecoveringRef.current || recoveryActiveRef.current) return
         const v = videoRef.current
-        if (v && v.seeking && statusRef.current === 'ready') {
-          if (recoveryCount.current >= 3) {
-            failPermanentlyRef.current?.(`seek stall at ${v.currentTime.toFixed(1)}s after 3 recovery attempts`)
-            return
+        if (!v || !v.seeking || statusRef.current !== 'ready') return
+        const now = Date.now()
+        const elapsedMs = now - seekStartAt
+        const elapsedNetMs = now - lastNetworkActivityRef.current
+        const shouldFire = shouldTriggerStallWatchdog({
+          kind: 'seek',
+          paused: v.paused,
+          ended: v.ended,
+          scrubbing: scrubbingRef.current,
+          isOnline: isOnlineRef.current,
+          isRecovering: isRecoveringRef.current || recoveryActiveRef.current,
+          elapsedMs,
+          elapsedSinceNetworkActivityMs: elapsedNetMs,
+          isLive: liveRef.current
+        })
+        if (!shouldFire) {
+          if (isOnlineRef.current && elapsedMs >= 6_000) {
+            setStatusText('Slow connection — seeking…')
           }
-          console.warn(`[player] seek stall detected: video.seeking remained true for 7s at ${v.currentTime.toFixed(1)}s`)
-          appendPlayerDebugLog({
-            level: 'WARN',
-            subsystem: 'WATCHDOG',
-            action: 'SEEK_STALL',
-            message: `Seek stall watchdog fired: HTMLMediaElement.seeking stayed true for 7s at ${v.currentTime.toFixed(1)}s`,
-            trigger: 'seekStallTimer (7000ms threshold reached)',
-            nextStep: 'Initiating recoverPlayback to reload stream and clear seek lock',
-            data: { currentTime: v.currentTime, seeking: v.seeking, readyState: v.readyState }
-          })
-          void recoverPlaybackRef.current?.(`seek stall at ${v.currentTime.toFixed(1)}s`)
+          scheduleSeekWatchdog()
+          return
         }
-      }, 7000)
+        appendPlayerDebugLog({
+          level: 'WARN',
+          subsystem: 'WATCHDOG',
+          action: 'SEEK_STALL',
+          message: `Seek stall watchdog fired after ${(elapsedMs / 1000).toFixed(1)}s at ${v.currentTime.toFixed(1)}s (no network bytes for ${(elapsedNetMs / 1000).toFixed(1)}s)`,
+          trigger: 'Progress-aware seek stall watchdog',
+          nextStep: 'Initiating recoverPlayback to reload stream and clear seek lock',
+          data: { currentTime: v.currentTime, seeking: v.seeking, readyState: v.readyState }
+        })
+        void recoverPlaybackRef.current?.(`seek stall at ${v.currentTime.toFixed(1)}s`)
+      }, 2_000)
     }
 
     const onPlaying = (): void => {
       clearSeekWatchdog()
       setPlaying(true)
-      if (statusRef.current === 'error' && recoveryCount.current === 0) {
+      if (statusRef.current === 'error' && recoveryBudgetRef.current.getReloadCount() === 0) {
         console.log('[player] playback resumed during error, clearing error overlay')
         setStatus('ready')
         setErrorMsg('')
@@ -1863,12 +2179,12 @@ export function useShakaPlayer({
         action: 'MEDIA_SEEKING',
         message: `HTMLMediaElement fired seeking event (target=${video.currentTime.toFixed(2)}s)`,
         trigger: 'video:seeking',
-        nextStep: 'Arming 7s seek stall watchdog'
+        nextStep: 'Arming progress-aware seek stall watchdog'
       })
       if (statusRef.current === 'ready' && !scrubbingRef.current) {
         setBusy(true)
         setStatusText('Seeking…')
-        startSeekWatchdog()
+        scheduleSeekWatchdog()
       }
     }
     const onSeeked = (): void => {
@@ -1911,8 +2227,14 @@ export function useShakaPlayer({
 
     return () => {
       clearSeekWatchdog()
-      if (!liveRef.current && video.currentTime > 0) {
-        onTimeUpdateRef.current(video.currentTime, video.duration || 0)
+      if (
+        !liveRef.current &&
+        statusRef.current !== 'error' &&
+        video.currentTime > 0 &&
+        Number.isFinite(video.duration) &&
+        video.duration > 0
+      ) {
+        onTimeUpdateRef.current(video.currentTime, video.duration)
       }
       video.removeEventListener('timeupdate', onTime)
       video.removeEventListener('progress', collectBuffered)

@@ -10,9 +10,29 @@ export class ElectronPoMinter implements PoMinter {
   private window: BrowserWindow | null = null
   private refreshTimer: NodeJS.Timeout | null = null
   private initPromise: Promise<boolean> | null = null
+  private initAbort: AbortController | null = null
+  private generation = 0
+  private destroyed = false
   private _expiresAt = 0
   private _isHealthy = false
   private _lastError: string | null = null
+
+  private runWithTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
+      timer.unref?.()
+      promise.then(
+        (value) => {
+          clearTimeout(timer)
+          resolve(value)
+        },
+        (err) => {
+          clearTimeout(timer)
+          reject(err)
+        }
+      )
+    })
+  }
 
   get expiresAt(): number {
     return this._expiresAt
@@ -29,7 +49,10 @@ export class ElectronPoMinter implements PoMinter {
   /**
    * Initializes or returns the existing offscreen background window.
    */
-  private async ensureWindow(): Promise<BrowserWindow> {
+  private async ensureWindow(expectedGen: number): Promise<BrowserWindow> {
+    if (this.destroyed || this.generation !== expectedGen) {
+      throw new Error('BotGuard minter was destroyed or superseded')
+    }
     if (this.window && !this.window.isDestroyed()) {
       return this.window
     }
@@ -56,6 +79,18 @@ export class ElectronPoMinter implements PoMinter {
       // Aborts/redirects on robots.txt still establish the youtube.com origin
     }
 
+    if (this.destroyed || this.generation !== expectedGen || win.isDestroyed()) {
+      if (!win.isDestroyed()) win.destroy()
+      throw new Error('BotGuard minter was destroyed while loading runtime')
+    }
+
+    win.webContents.on('render-process-gone', () => {
+      if (this.window === win) {
+        this._isHealthy = false
+        this.window = null
+      }
+    })
+
     win.once('closed', () => {
       if (this.window === win) {
         this.window = null
@@ -74,11 +109,16 @@ export class ElectronPoMinter implements PoMinter {
     getChallenge: () => Promise<BotGuardChallenge>,
     force = false
   ): Promise<boolean> {
+    this.destroyed = false
     if (!force && this.isHealthy) return true
     if (this.initPromise) {
       if (!force) return this.initPromise
       await this.initPromise.catch(() => false)
     }
+
+    const myGen = ++this.generation
+    const abort = new AbortController()
+    this.initAbort = abort
 
     this.initPromise = (async () => {
       this._lastError = null
@@ -92,20 +132,22 @@ export class ElectronPoMinter implements PoMinter {
       })
 
       try {
-        const win = await this.ensureWindow()
+        const win = await this.ensureWindow(myGen)
         const challenge = await getChallenge()
+        if (this.destroyed || this.generation !== myGen) return false
 
         const scriptUrl = challenge.interpreterUrl.startsWith('http')
           ? challenge.interpreterUrl
           : `https:${challenge.interpreterUrl}`
 
         const scriptRes = await fetch(scriptUrl, {
-          signal: AbortSignal.timeout(10_000)
+          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10_000)])
         })
         if (!scriptRes.ok) {
           throw new Error(`Failed to fetch BotGuard interpreter script: HTTP ${scriptRes.status}`)
         }
         const interpreterJs = await scriptRes.text()
+        if (this.destroyed || this.generation !== myGen || win.isDestroyed()) return false
 
         const payload = {
           interpreterJs,
@@ -116,7 +158,8 @@ export class ElectronPoMinter implements PoMinter {
           apiKey: GOOGLE_API_KEY
         }
 
-        const setupResult = await win.webContents.executeJavaScript(`
+        const setupResult = await this.runWithTimeout(
+          win.webContents.executeJavaScript(`
           (async () => {
             try {
               const p = ${JSON.stringify(payload)};
@@ -159,16 +202,24 @@ export class ElectronPoMinter implements PoMinter {
                 return { error: 'Failed to generate BotGuard snapshot string' };
               }
               
-              // Request integrity token from Google WAA
-              const itRes = await fetch(p.generateItUrl, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json+protobuf',
-                  'x-goog-api-key': p.apiKey,
-                  'x-user-agent': 'grpc-web-javascript/0.1'
-                },
-                body: JSON.stringify([p.requestKey, botguardResponse])
-              });
+              // Request integrity token from Google WAA (bounded timeout)
+              const itCtrl = new AbortController();
+              const itTimer = setTimeout(() => itCtrl.abort(), 10000);
+              let itRes;
+              try {
+                itRes = await fetch(p.generateItUrl, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json+protobuf',
+                    'x-goog-api-key': p.apiKey,
+                    'x-user-agent': 'grpc-web-javascript/0.1'
+                  },
+                  body: JSON.stringify([p.requestKey, botguardResponse]),
+                  signal: itCtrl.signal
+                });
+              } finally {
+                clearTimeout(itTimer);
+              }
               
               if (!itRes.ok) {
                 return { error: 'WAA GenerateIT request failed with status ' + itRes.status };
@@ -211,7 +262,12 @@ export class ElectronPoMinter implements PoMinter {
               return { error: err.message || String(err) };
             }
           })()
-        `)
+        `),
+          15_000,
+          'BotGuard VM initialization'
+        )
+
+        if (this.destroyed || this.generation !== myGen) return false
 
         if (!setupResult?.success) {
           throw new Error(setupResult?.error ?? 'Unknown error initializing BotGuard in Chromium')
@@ -230,15 +286,21 @@ export class ElectronPoMinter implements PoMinter {
         })
 
         // Schedule proactive refresh 2 hours before expiration (or halfway if TTL < 4h)
-        const refreshDelay = Math.max(60_000, ttlMs - 2 * 3600 * 1000)
+        const refreshDelay =
+          ttlMs < 4 * 3600 * 1000
+            ? Math.max(60_000, Math.floor(ttlMs / 2))
+            : ttlMs - 2 * 3600 * 1000
         if (this.refreshTimer) clearTimeout(this.refreshTimer)
         this.refreshTimer = setTimeout(() => {
-          void this.initialize(getChallenge, true)
+          if (!this.destroyed && this.generation === myGen) {
+            void this.initialize(getChallenge, true)
+          }
         }, refreshDelay)
         this.refreshTimer.unref?.()
 
         return true
       } catch (err) {
+        if (this.destroyed || this.generation !== myGen) return false
         const msg = (err as Error).message
         this._lastError = msg
         this._isHealthy = false
@@ -251,7 +313,10 @@ export class ElectronPoMinter implements PoMinter {
         })
         return false
       } finally {
-        this.initPromise = null
+        if (this.generation === myGen) {
+          this.initPromise = null
+          this.initAbort = null
+        }
       }
     })()
 
@@ -284,13 +349,17 @@ export class ElectronPoMinter implements PoMinter {
         })()
       `
 
-      const token = (await this.window.webContents.executeJavaScript(script)) as string
+      const token = (await this.runWithTimeout(
+        this.window.webContents.executeJavaScript(script),
+        8_000,
+        'BotGuard mint'
+      )) as string
       if (!token || typeof token !== 'string') {
         throw new Error('Invalid token returned by minter')
       }
       return token
     } catch (err) {
-      if (this.window?.isDestroyed() || this.window?.webContents?.isCrashed?.()) {
+      if (this.window?.isDestroyed()) {
         this._isHealthy = false
         this.window = null
       }
@@ -299,6 +368,12 @@ export class ElectronPoMinter implements PoMinter {
   }
 
   destroy(): void {
+    this.destroyed = true
+    this.generation += 1
+    if (this.initAbort) {
+      this.initAbort.abort()
+      this.initAbort = null
+    }
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer)
       this.refreshTimer = null
@@ -307,6 +382,7 @@ export class ElectronPoMinter implements PoMinter {
       this.window.destroy()
       this.window = null
     }
+    this.initPromise = null
     this._isHealthy = false
   }
 }

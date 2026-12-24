@@ -10,6 +10,7 @@ import type {
   VideoDetails,
   VideoSummary
 } from '../../shared/types'
+import { StreamRegistry, type RefreshStreamOptions, type RefreshStreamResult } from '../streamRegistry'
 import { ChannelService } from './channel'
 import { ManifestService } from './manifest'
 import { PlaylistService } from './playlist'
@@ -24,13 +25,15 @@ export class YoutubeService {
   private readonly playlistService: PlaylistService
   private readonly videoService: VideoService
   private readonly manifestService: ManifestService
+  readonly streamRegistry: StreamRegistry
 
-  constructor() {
+  constructor(streamRegistry: StreamRegistry = new StreamRegistry()) {
+    this.streamRegistry = streamRegistry
     this.searchService = new SearchService(this.tokens)
     this.channelService = new ChannelService(this.tokens)
     this.playlistService = new PlaylistService(this.tokens)
-    this.videoService = new VideoService()
-    this.manifestService = new ManifestService(this.videoService)
+    this.videoService = new VideoService(streamRegistry)
+    this.manifestService = new ManifestService(this.videoService, streamRegistry)
   }
 
   setProxyBase(base: string): void {
@@ -124,6 +127,10 @@ export class YoutubeService {
 
   getManifest(videoId: string, force = false): Promise<string | null> {
     return this.manifestService.getManifest(videoId, force)
+  }
+
+  refreshStreamUrls(videoId: string, opts?: RefreshStreamOptions): Promise<RefreshStreamResult> {
+    return this.manifestService.refreshStreamUrls(videoId, opts)
   }
 }
 

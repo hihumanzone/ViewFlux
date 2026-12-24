@@ -9,12 +9,22 @@ import { normLang, sameLanguage, type AudioTrack, type PlayerProps, type Variant
  */
 export const buildLiveStreamingConfig = (): Record<string, unknown> => ({
   rebufferingGoal: 2,
-  bufferingGoal: 10,
+  bufferingGoal: 12,
   bufferBehind: 15,
   safeSeekEndOffset: 2,
   returnToEndOfLiveWindowWhenOutside: true,
-  stallThreshold: 2,
-  stallEnabled: true
+  stallThreshold: 3,
+  stallEnabled: true,
+  segmentPrefetchLimit: 2,
+  retryParameters: {
+    maxAttempts: 4,
+    baseDelay: 500,
+    backoffFactor: 2,
+    fuzzFactor: 0.5,
+    connectionTimeout: 8_000,
+    stallTimeout: 8_000,
+    timeout: 20_000
+  }
 })
 
 export const LIVE_MANIFEST_CONFIG = {
@@ -23,39 +33,58 @@ export const LIVE_MANIFEST_CONFIG = {
   disableThumbnails: true,
   hls: {
     sequenceMode: false,
-    liveSegmentsDelay: 2
+    liveSegmentsDelay: 2,
+    ignoreTextStreamFailures: true
   }
 }
 
 export function buildShakaPlayerConfig(
   forLive: boolean,
-  preferredAudioLanguage: string | null | undefined
+  preferredAudioLanguage: string | null | undefined,
+  failureCallback?: (error: shaka.util.Error) => void
 ): shaka.extern.PlayerConfiguration {
   return {
     streaming: {
-      rebufferingGoal: 2,
-      bufferingGoal: 30,
+      rebufferingGoal: 2.5,
+      bufferingGoal: 45,
       bufferBehind: 60,
       returnToEndOfLiveWindowWhenOutside: true,
+      // Real Shaka 5 subtitle isolation (replaces broken category === 4 check).
+      ignoreTextStreamFailures: true,
+      gapDetectionThreshold: 0.5,
+      gapJumpTimerTime: 0.25,
+      segmentPrefetchLimit: 2,
+      // Split timeouts (Shaka 5 / Media3 best practice):
+      // - connectionTimeout: fail fast if TCP/HTTP never connects
+      // - stallTimeout: only abort if 0 bytes arrive for 15s (live: 8s)
+      // - timeout: generous total transfer ceiling so slow-but-moving segments finish cleanly!
       retryParameters: {
-        maxAttempts: 3,
-        baseDelay: 500,
+        maxAttempts: 4,
+        baseDelay: 750,
         backoffFactor: 2,
         fuzzFactor: 0.5,
-        timeout: 8000
+        connectionTimeout: 12_000,
+        stallTimeout: 15_000,
+        timeout: 45_000
       },
       stallEnabled: true,
-      stallThreshold: 3,
+      stallThreshold: 4,
       stallSkip: 0.1,
+      ...(failureCallback ? { failureCallback } : {}),
       ...(forLive ? buildLiveStreamingConfig() : {})
     },
     manifest: {
       retryParameters: {
         maxAttempts: 4,
-        baseDelay: 300,
+        baseDelay: 500,
         backoffFactor: 2,
         fuzzFactor: 0.5,
-        timeout: 15000
+        connectionTimeout: 10_000,
+        stallTimeout: 10_000,
+        timeout: 30_000
+      },
+      hls: {
+        ignoreTextStreamFailures: true
       },
       ...(forLive ? { raiseFatalErrorOnManifestUpdateRequestFailure: false } : {}),
       ...(forLive ? LIVE_MANIFEST_CONFIG : {})
@@ -113,21 +142,40 @@ export function createProxyRequestFilter(proxyBase: string): shaka.extern.Reques
   }
 }
 
-export function createRangeResponseFilter(): shaka.extern.ResponseFilter {
+export interface RangeResponseFilterCallbacks {
+  onNetworkActivity?: () => void
+}
+
+function getHeader(headers: Record<string, string> | undefined, name: string): string | undefined {
+  if (!headers) return undefined
+  const lower = name.toLowerCase()
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) return v
+  }
+  return undefined
+}
+
+export function createRangeResponseFilter(
+  callbacks: RangeResponseFilterCallbacks = {}
+): shaka.extern.ResponseFilter {
   return (type, response) => {
-    const rangeHeader =
-      response.originalRequest?.headers?.['Range'] ||
-      response.originalRequest?.headers?.['range']
-    if (!rangeHeader) return
+    // Note: Shaka's `HttpPluginUtils.makeResponse` throws `BAD_HTTP_STATUS` for
+    // non-2xx responses (403/409/410/429/5xx) BEFORE running response filters.
+    // Those are intercepted early on the `downloadfailed` player event instead.
+    const healed = getHeader(response.headers, 'x-viewflux-healed')
+    if (healed) {
+      appendPlayerDebugLog({
+        level: 'INFO',
+        subsystem: 'PROXY',
+        action: 'TRANSPARENT_HEAL',
+        message: `MediaProxy healed request transparently (${healed}) — playback uninterrupted`,
+        trigger: 'X-ViewFlux-Healed response header',
+        nextStep: 'Continuing normal Shaka playback with zero buffer loss',
+        data: { healed, status: response.status, uri: response.uri.slice(0, 140) }
+      })
+    }
 
-    const range = rangeHeader
-      .replace('bytes=', '')
-      .split('-')
-      .filter(Boolean)
-      .map((r) => parseInt(r, 10))
-    if (range.length !== 2 || Number.isNaN(range[0]) || Number.isNaN(range[1])) return
-
-    const expectedLength = range[1] - range[0] + 1
+    // Track real byte completions so the watchdogs stay patient on slow links.
     const data = response.data
     const currentLength =
       data instanceof ArrayBuffer
@@ -135,17 +183,37 @@ export function createRangeResponseFilter(): shaka.extern.ResponseFilter {
         : ArrayBuffer.isView(data)
           ? data.byteLength
           : 0
+    if (
+      currentLength > 0 &&
+      response.status != null &&
+      response.status >= 200 &&
+      response.status < 300
+    ) {
+      callbacks.onNetworkActivity?.()
+    }
 
+    const rangeHeader =
+      getHeader(response.originalRequest?.headers, 'range')
+    if (!rangeHeader) return
+
+    const bounds = /^bytes=(\d+)-(\d+)$/i.exec(rangeHeader.trim())
+    if (!bounds) return
+    const reqStart = Number.parseInt(bounds[1], 10)
+    const reqEnd = Number.parseInt(bounds[2], 10)
+    if (!Number.isFinite(reqStart) || !Number.isFinite(reqEnd) || reqEnd < reqStart) return
+
+    const expectedLength = reqEnd - reqStart + 1
     if (currentLength === expectedLength) return
 
-    // Valid EOF range responses return fewer bytes than requested; respect Content-Range if it reaches totalSize
-    const contentRange = response.headers?.['content-range'] || response.headers?.['Content-Range']
+    // Valid EOF range responses return fewer bytes than requested; respect Content-Range if it reaches totalSize.
+    const contentRange = getHeader(response.headers, 'content-range')
+    let respStart = response.status === 200 ? 0 : reqStart
     if (contentRange) {
       const match = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(contentRange)
       if (match) {
-        const respStart = parseInt(match[1], 10)
-        const respEnd = parseInt(match[2], 10)
-        const respTotal = match[3] === '*' ? null : parseInt(match[3], 10)
+        respStart = Number.parseInt(match[1], 10)
+        const respEnd = Number.parseInt(match[2], 10)
+        const respTotal = match[3] === '*' ? null : Number.parseInt(match[3], 10)
         const respExpected = respEnd - respStart + 1
         if (respTotal != null && respEnd + 1 >= respTotal && currentLength === respExpected) {
           return
@@ -153,26 +221,19 @@ export function createRangeResponseFilter(): shaka.extern.ResponseFilter {
       }
     }
 
-    if (currentLength > expectedLength) {
-      if (data instanceof ArrayBuffer) {
-        if (data.byteLength >= range[1] + 1) {
-          response.data = data.slice(range[0], range[1] + 1)
+    // Only slice when we actually have the requested offset inside the buffer,
+    // and copy out the requested range so we don't pin multi-MB ArrayBuffers.
+    if (currentLength > expectedLength && reqStart >= respStart) {
+      const offset = reqStart - respStart
+      if (offset + expectedLength <= currentLength) {
+        if (data instanceof ArrayBuffer) {
+          response.data = data.slice(offset, offset + expectedLength)
           response.status = 206
           return
         }
-        if (data.byteLength >= expectedLength) {
-          response.data = data.slice(0, expectedLength)
-          response.status = 206
-          return
-        }
-      } else if (ArrayBuffer.isView(data)) {
-        if (data.byteLength >= range[1] + 1) {
-          response.data = new Uint8Array(data.buffer, data.byteOffset + range[0], expectedLength)
-          response.status = 206
-          return
-        }
-        if (data.byteLength >= expectedLength) {
-          response.data = new Uint8Array(data.buffer, data.byteOffset, expectedLength)
+        if (ArrayBuffer.isView(data)) {
+          const view = new Uint8Array(data.buffer, data.byteOffset + offset, expectedLength)
+          response.data = view.slice().buffer
           response.status = 206
           return
         }
@@ -185,7 +246,7 @@ export function createRangeResponseFilter(): shaka.extern.ResponseFilter {
       action: 'RANGE_TRUNCATED',
       message: `Response payload truncated: received ${currentLength}B, expected ${expectedLength}B (Range: ${rangeHeader})`,
       trigger: 'shaka.Player ResponseFilter byte validation',
-      nextStep: 'Throwing shaka.util.Error(RECOVERABLE, NETWORK, BAD_HTTP_STATUS) to force segment retry',
+      nextStep: 'Throwing RECOVERABLE BAD_HTTP_STATUS to force segment retry',
       data: { currentLength, expectedLength, rangeHeader, uri: response.uri }
     })
     throw new shaka.util.Error(
@@ -194,8 +255,10 @@ export function createRangeResponseFilter(): shaka.extern.ResponseFilter {
       shaka.util.Error.Code.BAD_HTTP_STATUS,
       response.uri,
       response.status,
+      '',
       response.headers,
-      type
+      type,
+      response.originalUri
     )
   }
 }

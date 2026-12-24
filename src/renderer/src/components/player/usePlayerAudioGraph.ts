@@ -173,6 +173,7 @@ export function usePlayerAudioGraph({
 
       video.volume = 1
       video.muted = false
+      video.dataset.vfAudioGraph = '1'
 
       if (ctx.state === 'suspended') {
         void ctx.resume().catch(() => undefined)

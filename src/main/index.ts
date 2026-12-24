@@ -6,6 +6,7 @@ import { Store } from './store'
 import { YoutubeService } from './youtube'
 import { resetClient } from './youtube/client'
 import { MediaProxy } from './proxy'
+import { StreamRegistry } from './streamRegistry'
 import { fetchDislikes, fetchSponsorSegments } from './services'
 import { YOUTUBE_REQUEST_GLOBALS } from './http'
 import { initAutoUpdater } from './updater'
@@ -33,9 +34,12 @@ const store = new Store({
   userDataDir: app.getPath('userData'),
   appDataDir: app.getPath('appData')
 })
-const youtube = new YoutubeService()
+const streamRegistry = new StreamRegistry()
+const youtube = new YoutubeService(streamRegistry)
 const proxy = new MediaProxy({
   getManifest: (videoId, force) => youtube.getManifest(videoId, force),
+  refreshStreamUrls: (videoId, opts) => youtube.refreshStreamUrls(videoId, opts),
+  streamRegistry,
   getPoToken: (videoId) => poTokenService.getTokenForVideo(videoId),
   invalidatePoToken: (videoId) => poTokenService.invalidateToken(videoId),
   getVisitorData: () => poTokenService.getVisitorData(),
@@ -169,8 +173,8 @@ function createWindow(): void {
   mainWindow.on('closed', () => {
     setDebugLoggerWindow(null)
     mainWindow = null
-    poTokenService.destroy()
     if (process.platform !== 'darwin') {
+      poTokenService.destroy()
       app.quit()
     }
   })

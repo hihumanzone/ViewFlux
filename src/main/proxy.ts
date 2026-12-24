@@ -3,6 +3,25 @@ import { Readable, Transform } from 'node:stream'
 import { isAudioItagUrl } from '../shared/media'
 import type { PlaybackLogEntry } from '../shared/types'
 import { ORIGIN, REFERER, USER_AGENT } from './http'
+import {
+  IDLE_CHECK_INTERVAL_MS,
+  LIVE_IDLE_TIMEOUT_MS,
+  MAX_TRANSIENT_ATTEMPTS,
+  STREAM_IDLE_TIMEOUT_MS,
+  UPSTREAM_CONNECT_TIMEOUT_MS,
+  classifyUpstreamStatus,
+  computeBackoffMs,
+  isLiveStreamPath,
+  parseRangeRequest,
+  parseRetryAfterMs,
+  resolveRangeSlice,
+  sleepAbortable
+} from './proxyPolicy'
+import {
+  StreamRegistry,
+  type RefreshStreamOptions,
+  type RefreshStreamResult
+} from './streamRegistry'
 
 const ALLOWED_HOST_SUFFIXES = [
   'googlevideo.com',
@@ -12,11 +31,44 @@ const ALLOWED_HOST_SUFFIXES = [
   'ggpht.com'
 ]
 
-function isAllowed(target: URL): boolean {
+function isGoogleVideoHost(target: URL): boolean {
+  return target.hostname === 'googlevideo.com' || target.hostname.endsWith('.googlevideo.com')
+}
+
+function isGoogleMediaHost(hostname: string): boolean {
+  return (
+    hostname === 'googlevideo.com' ||
+    hostname.endsWith('.googlevideo.com') ||
+    hostname === 'youtube.com' ||
+    hostname.endsWith('.youtube.com')
+  )
+}
+
+function isAllowed(target: URL, allowedTestHost?: string): boolean {
+  if (allowedTestHost && target.protocol === 'http:' && target.hostname === allowedTestHost) {
+    return true
+  }
   if (target.protocol !== 'https:') return false
   return ALLOWED_HOST_SUFFIXES.some(
     (suffix) => target.hostname === suffix || target.hostname.endsWith(`.${suffix}`)
   )
+}
+
+function decodeXmlEntities(value: string): string {
+  return value
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+}
+
+function encodeXmlEntities(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
 }
 
 const PASSTHROUGH_HEADERS = [
@@ -64,27 +116,34 @@ function isPlaylistPrefix(bytes: Uint8Array): boolean {
  */
 async function sniffBody(body: ReadableStream<Uint8Array>): Promise<Sniffed> {
   const reader = body.getReader()
-  const chunks: Uint8Array[] = []
-  let size = 0
-  while (size < SNIFF_LIMIT) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (value) {
-      chunks.push(value)
-      size += value.byteLength
+  try {
+    const chunks: Uint8Array[] = []
+    let size = 0
+    while (size < SNIFF_LIMIT) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        chunks.push(value)
+        size += value.byteLength
+      }
     }
-  }
-  const prefix = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)))
-  if (!isPlaylistPrefix(prefix)) return { playlist: null, prefix, reader }
+    const prefix = Buffer.concat(
+      chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))
+    )
+    if (!isPlaylistPrefix(prefix)) return { playlist: null, prefix, reader }
 
-  const decoder = new TextDecoder('utf-8')
-  let text = decoder.decode(prefix, { stream: true })
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (value) text += decoder.decode(value, { stream: true })
+    const decoder = new TextDecoder('utf-8')
+    let text = decoder.decode(prefix, { stream: true })
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) text += decoder.decode(value, { stream: true })
+    }
+    return { playlist: text + decoder.decode(), prefix, reader }
+  } catch (err) {
+    void reader.cancel().catch(() => undefined)
+    throw err
   }
-  return { playlist: text + decoder.decode(), prefix, reader }
 }
 
 /** Re-emits already-sniffed bytes followed by the rest of the body, unchanged. */
@@ -107,7 +166,7 @@ async function* replay(sniffed: Sniffed): AsyncGenerator<Buffer> {
  */
 export function createRangeSliceStream(start: number, end?: number): Transform {
   let bytesSeen = 0
-  let ended = false
+  let ended = end !== undefined && end < start
   return new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       if (ended) {
@@ -145,25 +204,44 @@ export function createRangeSliceStream(start: number, end?: number): Transform {
 
 export type ProxyDebugLogEntry = Omit<PlaybackLogEntry, 'id' | 'timestamp' | 'isoTime'>
 
+export interface MediaProxyTimeouts {
+  connectTimeoutMs?: number
+  idleTimeoutMs?: number
+  liveIdleTimeoutMs?: number
+  idleCheckIntervalMs?: number
+  backoffBaseMs?: number
+  backoffMaxMs?: number
+}
+
 export interface MediaProxyOptions {
-  /** Returns a DASH manifest (already rewritten to proxy URLs) for a video. */
+  /** Returns a DASH/HLS manifest (already rewritten to proxy URLs) for a video. */
   getManifest: (videoId: string, force?: boolean) => Promise<string | null>
+  /** Refreshes signed stream URLs in StreamRegistry without tearing down the player. */
+  refreshStreamUrls?: (videoId: string, opts?: RefreshStreamOptions) => Promise<RefreshStreamResult>
+  streamRegistry?: StreamRegistry
   getPoToken?: (videoId: string) => Promise<string | null>
   invalidatePoToken?: (videoId: string) => void
   getVisitorData?: () => string | null
   getCookies?: () => Promise<string | null>
   onDebugLog?: (entry: ProxyDebugLogEntry) => void
+  timeouts?: MediaProxyTimeouts
+  /**
+   * Test-only override allowing HTTP loopback upstreams (must be `127.0.0.1`
+   * when set). Never supplied in production.
+   */
+  allowedTestHost?: string
 }
 
-function attachCloseCleanup(req: IncomingMessage, res: ServerResponse, cleanup: () => void): void {
+function attachCloseCleanup(_req: IncomingMessage, res: ServerResponse, cleanup: () => void): void {
   let cleaned = false
   const run = (): void => {
     if (cleaned) return
     cleaned = true
     cleanup()
   }
-  req.once('close', run)
-  res.once('close', run)
+  res.once('close', () => {
+    if (!res.writableEnded) run()
+  })
 }
 
 /**
@@ -174,11 +252,17 @@ function attachCloseCleanup(req: IncomingMessage, res: ServerResponse, cleanup: 
  */
 export class MediaProxy {
   private readonly options: MediaProxyOptions
+  private readonly registry: StreamRegistry
+  private readonly allowedTestHost?: string
   private server: Server | null = null
+  private startPromise: Promise<string> | null = null
   private port = 0
 
   constructor(options: MediaProxyOptions) {
     this.options = options
+    this.registry = options.streamRegistry ?? new StreamRegistry()
+    this.allowedTestHost =
+      options.allowedTestHost === '127.0.0.1' ? options.allowedTestHost : undefined
   }
 
   get baseUrl(): string {
@@ -198,23 +282,32 @@ export class MediaProxy {
   }
 
   async start(): Promise<string> {
-    if (this.server) return this.baseUrl
-    this.server = createServer((req, res) => {
-      this.handle(req, res).catch((err) => {
-        console.error('[proxy] unhandled error', err)
-        if (!res.headersSent) res.writeHead(502)
-        res.end()
+    if (this.server && this.port > 0) return this.baseUrl
+    if (this.startPromise) return this.startPromise
+
+    this.startPromise = new Promise<string>((resolve, reject) => {
+      const server = createServer((req, res) => {
+        this.handle(req, res).catch((err) => {
+          console.error('[proxy] unhandled error', err)
+          if (!res.headersSent) res.writeHead(502)
+          res.end()
+        })
       })
-    })
-    await new Promise<void>((resolve, reject) => {
-      this.server!.once('error', reject)
-      this.server!.listen(0, '127.0.0.1', () => {
-        const address = this.server!.address()
+      server.once('error', (err) => {
+        this.server = null
+        this.port = 0
+        this.startPromise = null
+        reject(err)
+      })
+      server.listen(0, '127.0.0.1', () => {
+        const address = server.address()
         if (address && typeof address === 'object') this.port = address.port
-        resolve()
+        this.server = server
+        this.startPromise = null
+        resolve(this.baseUrl)
       })
     })
-    return this.baseUrl
+    return this.startPromise
   }
 
   async stop(): Promise<void> {
@@ -245,7 +338,10 @@ export class MediaProxy {
     res.setHeader('Access-Control-Allow-Origin', '*')
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
     res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Authorization, X-Client-Data, Accept, If-Range, If-None-Match, If-Modified-Since')
-    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Date, ETag')
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Range, Content-Length, Accept-Ranges, Date, ETag, X-ViewFlux-Healed, X-ViewFlux-Recovery'
+    )
   }
 
   private debugLog(entry: ProxyDebugLogEntry): void {
@@ -258,6 +354,12 @@ export class MediaProxy {
     if (req.method === 'OPTIONS') {
       res.writeHead(204)
       res.end()
+      return
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405, { Allow: 'GET, HEAD, OPTIONS' })
+      res.end('method not allowed')
       return
     }
 
@@ -336,7 +438,7 @@ export class MediaProxy {
       res.end('invalid url')
       return
     }
-    if (!isAllowed(target)) {
+    if (!isAllowed(target, this.allowedTestHost)) {
       res.writeHead(403)
       res.end('host not allowed')
       return
@@ -352,59 +454,134 @@ export class MediaProxy {
 
     const itag = target.searchParams.get('itag') ?? 'unknown'
     const requestedRange = (req.headers.range as string) ?? 'full'
-    const canonicalVideoId = url.searchParams.get('v') || target.searchParams.get('id') || 'VIEWFLUX_MEDIA'
+    const canonicalVideoId = url.searchParams.get('v') || target.searchParams.get('id') || ''
+    const isLiveHint = isLiveStreamPath(target) || url.searchParams.get('live') === '1'
+    const connectTimeoutMs = this.options.timeouts?.connectTimeoutMs ?? UPSTREAM_CONNECT_TIMEOUT_MS
+    const idleTimeoutMs = isLiveHint
+      ? (this.options.timeouts?.liveIdleTimeoutMs ?? LIVE_IDLE_TIMEOUT_MS)
+      : (this.options.timeouts?.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS)
+    const idleCheckIntervalMs = this.options.timeouts?.idleCheckIntervalMs ?? IDLE_CHECK_INTERVAL_MS
+    const backoffBaseMs = this.options.timeouts?.backoffBaseMs ?? 400
+    const backoffMaxMs = this.options.timeouts?.backoffMaxMs ?? 6_000
 
     this.debugLog({
       level: 'debug',
       subsystem: 'PROXY',
       action: 'PROXY_MEDIA_REQUEST',
-      message: `GET /media (itag=${itag}, video=${canonicalVideoId}, Range: ${requestedRange})`,
+      message: `GET /media (itag=${itag}, video=${canonicalVideoId || 'none'}, Range: ${requestedRange})`,
       trigger: 'Shaka/HTML5 video range request to localhost proxy',
       data: {
         host: target.host,
         itag,
         range: requestedRange,
         pathname: target.pathname,
-        videoId: canonicalVideoId
+        videoId: canonicalVideoId || null
       }
     })
 
     const controller = new AbortController()
     let clientClosed = false
-    req.once('close', () => {
-      clientClosed = true
-      controller.abort()
+    res.once('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true
+        controller.abort()
+      }
     })
 
     let currentTarget = target
-    // Ensure googlevideo requests carry a PO token if one is available
-    if (
-      currentTarget.hostname.endsWith('googlevideo.com') &&
-      !currentTarget.searchParams.has('pot') &&
-      this.options.getPoToken
-    ) {
-      try {
-        const token = await this.options.getPoToken(canonicalVideoId)
-        if (token) {
-          const nextUrl = new URL(currentTarget.toString())
-          nextUrl.searchParams.set('pot', token)
-          currentTarget = nextUrl
+    let healedReason: string | null = null
+
+    // OuterTune-style expiry-aware URL resolution: if a fresher signed URL is
+    // already registered for (videoId, itag), swap transparently before hitting CDN.
+    if (canonicalVideoId) {
+      const resolved = this.registry.resolveFreshUrl(canonicalVideoId, currentTarget.toString())
+      if (resolved.replaced) {
+        try {
+          currentTarget = new URL(resolved.url)
+          healedReason = 'url-cached-refresh'
+          this.debugLog({
+            level: 'info',
+            subsystem: 'PROXY',
+            action: 'TRANSPARENT_HEAL',
+            message: `Swapped stale URL for fresh cached URL (itag=${itag}, video=${canonicalVideoId})`,
+            trigger: 'StreamRegistry proactive cache hit',
+            nextStep: 'Forwarding Range request directly to fresh CDN URL'
+          })
+        } catch {
+          /* keep original URL */
         }
-      } catch {
-        // Fall through to query without pot
+      }
+      if (resolved.expiringSoon && this.options.refreshStreamUrls) {
+        // Fire-and-forget proactive refresh before current signed URL hits 403.
+        const refreshFn = this.options.refreshStreamUrls
+        void this.registry
+          .refreshCoalesced(canonicalVideoId, refreshFn, {
+            reason: 'expiring-soon'
+          })
+          .then((result) => {
+            if (result.skippedReason === 'coalesced' || result.skippedReason === 'cooldown') return
+            this.debugLog({
+              level: result.ok ? 'info' : 'warn',
+              subsystem: 'PROXY',
+              action: result.ok ? 'PROACTIVE_URL_REFRESH_OK' : 'PROACTIVE_URL_REFRESH_FAIL',
+              message: result.ok
+                ? `Proactively refreshed stream URLs before expiry (video=${canonicalVideoId}, client=${result.clientUsed ?? 'unknown'})`
+                : `Proactive URL refresh skipped/failed: ${result.error ?? result.skippedReason ?? 'unknown'}`,
+              trigger: 'Signed URL nearing expiration (< 5m remaining)',
+              data: { videoId: canonicalVideoId, clientUsed: result.clientUsed, itags: result.itags.length }
+            })
+          })
       }
     }
 
+    // Ensure googlevideo requests carry a PO token if one is available
+    const attachPoTokenIfNeeded = async (u: URL, forceFetch = false): Promise<URL> => {
+      if (
+        !canonicalVideoId ||
+        !this.options.getPoToken ||
+        (!isGoogleVideoHost(u) && !this.allowedTestHost)
+      ) {
+        return u
+      }
+      if (!forceFetch && u.searchParams.has('pot')) return u
+      try {
+        const token = await this.options.getPoToken(canonicalVideoId)
+        if (token) {
+          const nextUrl = new URL(u.toString())
+          nextUrl.searchParams.set('pot', token)
+          return nextUrl
+        }
+      } catch {
+        // Fall through without pot
+      }
+      return u
+    }
+
+    currentTarget = await attachPoTokenIfNeeded(currentTarget)
+
     let upstream: Response | null = null
     let lastStatus = 0
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (clientClosed) return
-      try {
-        const timeoutSignal = AbortSignal.timeout(15_000)
-        const attemptSignal = AbortSignal.any
-          ? AbortSignal.any([controller.signal, timeoutSignal])
-          : controller.signal
+    let poRefreshTried = false
+    let urlRefreshTried = false
+    let transientAttempts = 0
+    let rateLimitAttempts = 0
+    let disallowedRedirect = false
+    let manifestChanged = false
 
+    const maxLoopIterations = 6
+    for (let iter = 0; iter < maxLoopIterations; iter++) {
+      if (clientClosed) return
+
+      // Connect/header timeout ONLY: cleared immediately once response headers
+      // arrive so slow-but-progressing downloads are never aborted prematurely.
+      const connectController = new AbortController()
+      const connectTimer = setTimeout(() => {
+        connectController.abort(new Error(`upstream connect timeout after ${connectTimeoutMs}ms`))
+      }, connectTimeoutMs)
+      connectTimer.unref?.()
+      const attemptSignal = AbortSignal.any([controller.signal, connectController.signal])
+
+      try {
         let resp = await fetch(currentTarget, {
           headers,
           redirect: 'manual',
@@ -418,8 +595,18 @@ export class MediaProxy {
           redirects++
           const location = resp.headers.get('location')
           if (!location) break
-          const nextUrl = new URL(location, currentTarget)
-          if (!isAllowed(nextUrl)) break
+          let nextUrl: URL
+          try {
+            nextUrl = new URL(location, currentTarget)
+          } catch {
+            break
+          }
+          if (!isAllowed(nextUrl, this.allowedTestHost)) {
+            await resp.body?.cancel().catch(() => undefined)
+            disallowedRedirect = true
+            break
+          }
+          await resp.body?.cancel().catch(() => undefined)
           currentTarget = nextUrl
           resp = await fetch(currentTarget, {
             headers,
@@ -429,40 +616,205 @@ export class MediaProxy {
           lastStatus = resp.status
         }
 
-        // Automatic 403 Forbidden recovery: Invalidate expired token and retry with freshly minted PO token
-        if (resp.status === 403 && attempt === 0 && !clientClosed && this.options.getPoToken) {
+        // Headers received — disarm connect timeout so the streaming body can
+        // trickle as slowly as needed as long as bytes keep arriving.
+        clearTimeout(connectTimer)
+
+        if (disallowedRedirect) {
           this.debugLog({
             level: 'warn',
             subsystem: 'PROXY',
-            action: 'UPSTREAM_403_RECOVERY',
-            message: `Upstream returned 403 Forbidden for itag=${itag} (video=${canonicalVideoId}). Invalidating PO token and attempting recovery refresh.`,
-            trigger: 'GVS 403 Forbidden',
-            nextStep: 'Invalidating token and attempting fresh request'
+            action: 'REDIRECT_BLOCKED',
+            message: `Blocked redirect to disallowed host for itag=${itag}`,
+            trigger: 'MediaProxy redirect allowlist check',
+            nextStep: 'Returning HTTP 403'
           })
-          this.options.invalidatePoToken?.(canonicalVideoId)
-          const freshToken = await this.options.getPoToken(canonicalVideoId)
-          if (freshToken) {
-            const nextUrl = new URL(currentTarget.toString())
-            nextUrl.searchParams.set('pot', freshToken)
-            currentTarget = nextUrl
-            await resp.body?.cancel().catch(() => undefined)
-            continue
+          if (!res.headersSent && !clientClosed) {
+            res.writeHead(403, { 'Cache-Control': 'no-store' })
+            res.end('redirect host not allowed')
           }
+          return
         }
 
-        if (resp.status >= 500) {
-          await resp.body?.cancel().catch(() => undefined)
-          if (attempt < 2 && !clientClosed) {
-            await new Promise((resolve) => setTimeout(resolve, 300 * 2 ** attempt))
-            continue
-          }
+        const statusClass = classifyUpstreamStatus(resp.status)
+
+        if (statusClass === 'ok') {
+          upstream = resp
+          break
         }
+
+        if (statusClass === 'auth_or_expired' && !clientClosed) {
+          // Stage A: Rate-limited PO token invalidation + refresh (cheap fix first).
+          const canTryPo =
+            !poRefreshTried &&
+            Boolean(canonicalVideoId) &&
+            Boolean(this.options.getPoToken) &&
+            (isGoogleVideoHost(currentTarget) || Boolean(this.allowedTestHost))
+
+          if (canTryPo) {
+            poRefreshTried = true
+            const claimed = this.registry.tryClaimPoRefresh(canonicalVideoId)
+            const prevPot = currentTarget.searchParams.get('pot')
+            if (claimed) {
+              this.options.invalidatePoToken?.(canonicalVideoId)
+            }
+            const freshToken = await this.options.getPoToken!(canonicalVideoId).catch(() => null)
+            if (freshToken && freshToken !== prevPot) {
+              const nextUrl = new URL(currentTarget.toString())
+              nextUrl.searchParams.set('pot', freshToken)
+              currentTarget = nextUrl
+              healedReason = 'po-token-refreshed'
+              this.debugLog({
+                level: 'warn',
+                subsystem: 'PROXY',
+                action: 'UPSTREAM_403_PO_RECOVERY',
+                message: `HTTP ${resp.status} for itag=${itag} (video=${canonicalVideoId}). Retrying Range with refreshed PO token.`,
+                trigger: `Upstream HTTP ${resp.status}`,
+                nextStep: 'Retrying exact Range request with fresh PO token'
+              })
+              await resp.body?.cancel().catch(() => undefined)
+              continue
+            }
+          }
+
+          // Stage B: SmartTube / OuterTune lesson — never hammer a dead signed URL!
+          // Refresh the manifest once (coalesced across parallel audio/video requests),
+          // swap to the fresh URL for this (videoId, itag), and retry exact Range.
+          if (!urlRefreshTried && canonicalVideoId && this.options.refreshStreamUrls) {
+            urlRefreshTried = true
+            this.registry.markUrlDead(canonicalVideoId, currentTarget.toString())
+            this.debugLog({
+              level: 'warn',
+              subsystem: 'PROXY',
+              action: 'UPSTREAM_403_URL_RECOVERY',
+              message: `HTTP ${resp.status} persisted for itag=${itag} (video=${canonicalVideoId}). Refreshing signed stream URLs in background.`,
+              trigger: `Upstream HTTP ${resp.status} (signed URL likely expired)`,
+              nextStep: 'Running coalesced refreshStreamUrls and swapping to fresh URL for same itag'
+            })
+            const refreshRes = await this.registry.refreshCoalesced(
+              canonicalVideoId,
+              this.options.refreshStreamUrls,
+              {
+                force: true,
+                bypassCooldown: true,
+                preferAlternateClient: true,
+                reason: `upstream-${resp.status}`
+              }
+            )
+
+            const fresh = this.registry.resolveFreshUrl(canonicalVideoId, currentTarget.toString())
+            if (fresh.replaced) {
+              try {
+                currentTarget = await attachPoTokenIfNeeded(new URL(fresh.url))
+                healedReason = 'url-refreshed'
+                await resp.body?.cancel().catch(() => undefined)
+                continue
+              } catch {
+                /* fall through */
+              }
+            }
+
+            if (refreshRes.ok && itag !== 'unknown' && !this.registry.hasItag(canonicalVideoId, itag)) {
+              // Refreshed manifest succeeded on an alternate client that lacks this itag.
+              // Signal Shaka so it cleanly reloads the new manifest preserving resumeAt.
+              manifestChanged = true
+              await resp.body?.cancel().catch(() => undefined)
+              break
+            }
+
+            if (refreshRes.skippedReason === 'circuit_open') {
+              this.debugLog({
+                level: 'error',
+                subsystem: 'PROXY',
+                action: 'REFRESH_CIRCUIT_OPEN',
+                message: refreshRes.error ?? 'Stream refresh circuit breaker open',
+                trigger: `Repeated HTTP ${resp.status}`,
+                nextStep: 'Returning upstream error cleanly to prevent infinite retry loop'
+              })
+            }
+          }
+
+          upstream = resp
+          break
+        }
+
+        if (statusClass === 'not_found' && !clientClosed) {
+          // Live/rotated VOD URLs occasionally 404 right as they expire: allow
+          // at most 1 URL refresh, then fail fast without retrying blindly.
+          if (!urlRefreshTried && canonicalVideoId && this.options.refreshStreamUrls) {
+            urlRefreshTried = true
+            this.registry.markUrlDead(canonicalVideoId, currentTarget.toString())
+            const refreshRes = await this.registry.refreshCoalesced(
+              canonicalVideoId,
+              this.options.refreshStreamUrls,
+              {
+                force: true,
+                bypassCooldown: true,
+                preferAlternateClient: true,
+                reason: 'upstream-404'
+              }
+            )
+            const fresh = this.registry.resolveFreshUrl(canonicalVideoId, currentTarget.toString())
+            if (fresh.replaced) {
+              try {
+                currentTarget = await attachPoTokenIfNeeded(new URL(fresh.url))
+                healedReason = 'url-refreshed'
+                await resp.body?.cancel().catch(() => undefined)
+                continue
+              } catch {
+                /* fall through */
+              }
+            }
+            if (refreshRes.ok && itag !== 'unknown' && !this.registry.hasItag(canonicalVideoId, itag)) {
+              manifestChanged = true
+              await resp.body?.cancel().catch(() => undefined)
+              break
+            }
+          }
+          upstream = resp
+          break
+        }
+
+        if (statusClass === 'rate_limited' && rateLimitAttempts < 2 && !clientClosed) {
+          rateLimitAttempts++
+          const retryAfterMs = parseRetryAfterMs(resp.headers.get('retry-after'))
+          const delayMs =
+            retryAfterMs ?? computeBackoffMs(rateLimitAttempts - 1, backoffBaseMs * 2, backoffMaxMs)
+          await resp.body?.cancel().catch(() => undefined)
+          this.debugLog({
+            level: 'warn',
+            subsystem: 'PROXY',
+            action: 'UPSTREAM_429_BACKOFF',
+            message: `Rate-limited (HTTP 429) for itag=${itag}. Backing off ${delayMs}ms (attempt ${rateLimitAttempts}/2).`,
+            trigger: 'Upstream HTTP 429',
+            nextStep: 'Retrying Range request after Retry-After / jittered backoff'
+          })
+          const ok = await sleepAbortable(delayMs, controller.signal)
+          if (!ok) return
+          continue
+        }
+
+        if (statusClass === 'transient' && transientAttempts < MAX_TRANSIENT_ATTEMPTS - 1 && !clientClosed) {
+          transientAttempts++
+          const retryAfterMs = parseRetryAfterMs(resp.headers.get('retry-after'))
+          const delayMs =
+            retryAfterMs ?? computeBackoffMs(transientAttempts - 1, backoffBaseMs, backoffMaxMs)
+          await resp.body?.cancel().catch(() => undefined)
+          const ok = await sleepAbortable(delayMs, controller.signal)
+          if (!ok) return
+          continue
+        }
+
         upstream = resp
         break
       } catch (err) {
+        clearTimeout(connectTimer)
         if (clientClosed || controller.signal.aborted) return
-        if (attempt < 2) {
-          await new Promise((resolve) => setTimeout(resolve, 300 * 2 ** attempt))
+        if (transientAttempts < MAX_TRANSIENT_ATTEMPTS - 1) {
+          transientAttempts++
+          const delayMs = computeBackoffMs(transientAttempts - 1, backoffBaseMs, backoffMaxMs)
+          const ok = await sleepAbortable(delayMs, controller.signal)
+          if (!ok) return
           continue
         }
         console.error('[proxy] upstream media fetch failed', err)
@@ -470,14 +822,33 @@ export class MediaProxy {
       }
     }
 
+    if (manifestChanged) {
+      this.debugLog({
+        level: 'warn',
+        subsystem: 'PROXY',
+        action: 'MANIFEST_CHANGED_SIGNAL',
+        message: `Refreshed stream no longer includes itag=${itag}; signaling Shaka to reload manifest`,
+        trigger: 'Client fallback changed available representations',
+        nextStep: 'Returning 409 with X-ViewFlux-Recovery: manifest-changed'
+      })
+      if (!res.headersSent && !clientClosed) {
+        res.writeHead(409, {
+          'Cache-Control': 'no-store',
+          'X-ViewFlux-Recovery': 'manifest-changed'
+        })
+        res.end('manifest changed after stream refresh')
+      }
+      return
+    }
+
     if (!upstream) {
       this.debugLog({
         level: 'error',
         subsystem: 'PROXY',
         action: 'UPSTREAM_FETCH_FAILED',
-        message: `Upstream fetch failed after 3 attempts for itag=${itag} (lastStatus: ${lastStatus})`,
+        message: `Upstream fetch failed for itag=${itag} (lastStatus: ${lastStatus})`,
         trigger: 'MediaProxy fetch loop exhausted',
-        nextStep: 'Responding with HTTP 502 to Shaka player to trigger retry/recovery',
+        nextStep: 'Responding with HTTP 502 to Shaka player',
         rawError: `Upstream unavailable (status ${lastStatus})`,
         data: { itag, lastStatus, host: target.host }
       })
@@ -488,13 +859,26 @@ export class MediaProxy {
       return
     }
 
+    if (healedReason) {
+      res.setHeader('X-ViewFlux-Healed', healedReason)
+      this.debugLog({
+        level: 'info',
+        subsystem: 'PROXY',
+        action: 'TRANSPARENT_HEAL_SUCCESS',
+        message: `Transparently healed itag=${itag} via ${healedReason} (HTTP ${upstream.status})`,
+        trigger: healedReason,
+        nextStep: 'Serving recovered bytes directly to Shaka without player teardown',
+        data: { itag, healedReason, status: upstream.status }
+      })
+    }
+
     const isErr = upstream.status >= 400
     this.debugLog({
       level: isErr ? 'warn' : 'debug',
       subsystem: 'PROXY',
       action: isErr ? 'UPSTREAM_HTTP_ERROR' : 'UPSTREAM_RESPONSE',
       message: `Upstream responded with HTTP ${upstream.status} for itag=${itag}`,
-      trigger: 'fetch to googlevideo.com',
+      trigger: 'fetch to media upstream',
       nextStep: isErr ? 'Returning upstream status to player' : 'Streaming response body to player',
       rawError: isErr ? `HTTP ${upstream.status} ${upstream.statusText}` : undefined,
       data: {
@@ -549,7 +933,12 @@ export class MediaProxy {
       try {
         sniffed = await sniffBody(upstream.body)
         if (sniffed.playlist !== null) {
-          const rewritten = rewriteHls(sniffed.playlist, this.baseUrl, target)
+          const rewritten = rewriteHls(
+            sniffed.playlist,
+            this.baseUrl,
+            target,
+            canonicalVideoId || undefined
+          )
           const buffer = Buffer.from(rewritten, 'utf-8')
           res.setHeader('content-type', 'application/vnd.apple.mpegurl')
           res.setHeader('content-length', String(buffer.byteLength))
@@ -559,9 +948,6 @@ export class MediaProxy {
           return
         }
       } catch (err) {
-        // Client navigations abort in-flight playlist fetches constantly
-        // (Shaka re-requests variant playlists every few seconds and drops
-        // the old one) — an AbortError here is routine, not a failure.
         const aborted =
           clientClosed ||
           (err instanceof DOMException && err.name === 'AbortError') ||
@@ -592,43 +978,54 @@ export class MediaProxy {
           target.pathname.includes('/govp/') ||
           (target.pathname.includes('/sq/') && !isAudioItagUrl(target.href))))
 
-    const rangeHeader = req.headers.range
-    let rangeStart: number | undefined
-    let rangeEnd: number | undefined
-    if (typeof rangeHeader === 'string') {
-      const match = /^bytes=(\d+)-(\d+)?$/i.exec(rangeHeader)
-      if (match) {
-        rangeStart = parseInt(match[1], 10)
-        if (match[2] !== undefined) {
-          rangeEnd = parseInt(match[2], 10)
-        }
-      }
-    }
+    const parsedRange = parseRangeRequest(req.headers.range)
+    const contentEncoding = (upstream.headers.get('content-encoding') ?? '').toLowerCase()
+    const isDecompressed = contentEncoding !== '' && contentEncoding !== 'identity'
+    const upstreamTotalStr = !isDecompressed ? upstream.headers.get('content-length') : null
+    const parsedTotal = upstreamTotalStr ? Number.parseInt(upstreamTotalStr, 10) : undefined
+    const totalSize = parsedTotal !== undefined && Number.isFinite(parsedTotal) ? parsedTotal : undefined
 
-    const shouldSlice = upstream.status === 200 && rangeStart !== undefined
+    let shouldSlice = false
+    let sliceBounds: { start: number; end?: number } | null = null
     let outStatus = upstream.status
 
-    if (shouldSlice && rangeStart !== undefined) {
-      outStatus = 206
-      const upstreamTotalStr = upstream.headers.get('content-length')
-      const totalSize = upstreamTotalStr ? parseInt(upstreamTotalStr, 10) : undefined
-      if (rangeEnd === undefined && totalSize !== undefined) {
-        rangeEnd = totalSize - 1
+    if (upstream.status === 200 && parsedRange !== null) {
+      const resolved = resolveRangeSlice(parsedRange, totalSize)
+      if (resolved === 'unsatisfiable') {
+        void upstream.body.cancel().catch(() => undefined)
+        res.writeHead(416, {
+          'Content-Range': `bytes */${totalSize ?? '*'}`,
+          'Cache-Control': 'no-store'
+        })
+        res.end()
+        return
       }
+      shouldSlice = true
+      outStatus = 206
       for (const name of PASSTHROUGH_HEADERS) {
         if (name === 'content-length' || name === 'content-range') continue
         const value = upstream.headers.get(name)
         if (value) res.setHeader(name, value)
       }
-      if (rangeEnd !== undefined) {
-        const sliceLen = Math.max(0, rangeEnd - rangeStart + 1)
-        res.setHeader('content-length', String(sliceLen))
-        res.setHeader('content-range', `bytes ${rangeStart}-${rangeEnd}/${totalSize ?? '*'}`)
+      if (resolved === 'unknown_total') {
+        const start = parsedRange.kind === 'bounds' ? parsedRange.start : 0
+        const end = parsedRange.kind === 'bounds' ? parsedRange.end : undefined
+        sliceBounds = { start, end }
+        res.setHeader(
+          'content-range',
+          end !== undefined ? `bytes ${start}-${end}/*` : `bytes ${start}-*/*`
+        )
+        if (end !== undefined) {
+          res.setHeader('content-length', String(end - start + 1))
+        }
       } else {
-        res.setHeader('content-range', `bytes ${rangeStart}-*/*`)
+        sliceBounds = { start: resolved.start, end: resolved.end }
+        res.setHeader('content-length', String(resolved.contentLength))
+        res.setHeader('content-range', `bytes ${resolved.start}-${resolved.end}/${totalSize}`)
       }
     } else {
       for (const name of PASSTHROUGH_HEADERS) {
+        if (isDecompressed && name === 'content-length') continue
         const value = upstream.headers.get(name)
         if (value) res.setHeader(name, value)
       }
@@ -637,18 +1034,15 @@ export class MediaProxy {
     res.setHeader('cache-control', 'no-cache, no-store, must-revalidate')
     res.setHeader('pragma', 'no-cache')
     res.setHeader('vary', 'Range, Origin')
-    res.setHeader('accept-ranges', 'bytes')
+    if (!isErr && !isLiveHint) {
+      res.setHeader('accept-ranges', 'bytes')
+    }
 
-    if (isAac) {
-      const ct = res.getHeader('content-type')
-      if (!ct || ct === 'application/octet-stream') {
-        res.setHeader('content-type', 'audio/aac')
-      }
-    } else if (isTsSegment) {
-      const ct = res.getHeader('content-type')
-      if (!ct || ct === 'application/octet-stream') {
-        res.setHeader('content-type', 'video/mp2t')
-      }
+    const existingCt = String(res.getHeader('content-type') ?? '').split(';')[0].trim().toLowerCase()
+    if (isAac && (!existingCt || existingCt === 'application/octet-stream')) {
+      res.setHeader('content-type', 'audio/aac')
+    } else if (isTsSegment && (!existingCt || existingCt === 'application/octet-stream')) {
+      res.setHeader('content-type', 'video/mp2t')
     }
     res.writeHead(outStatus)
 
@@ -658,34 +1052,45 @@ export class MediaProxy {
       ? Readable.from(replay(sniffed))
       : Readable.fromWeb(upstream.body as unknown as import('stream/web').ReadableStream)
 
-    // Abort if upstream stops sending data for 10 seconds to prevent hanging TCP sockets
-    let idleTimer: NodeJS.Timeout | null = null
-    const resetIdleTimer = (): void => {
-      if (idleTimer) clearTimeout(idleTimer)
-      idleTimer = setTimeout(() => {
-        this.debugLog({
-          level: 'error',
-          subsystem: 'PROXY',
-          action: 'STREAM_IDLE_TIMEOUT',
-          message: `Upstream media body stalled for 10s (itag=${itag}). Terminating socket to prevent player freeze.`,
-          trigger: 'MediaProxy handleMedia 10s inactivity timer',
-          nextStep: 'Socket destroyed; Shaka/watchdogs will detect drop and trigger recovery retry'
-        })
-        console.warn('[proxy] upstream media body stalled (10s idle timeout), terminating connection')
-        stream.destroy(new Error('upstream body timeout'))
-        res.destroy()
-      }, 10_000)
-      idleTimer.unref?.()
-    }
+    // Progress-aware idle detector: single interval checking last byte timestamp
+    // instead of allocating a new timer on every chunk. Also pauses while the
+    // response socket is under backpressure (`res.writableNeedDrain`), so a full
+    // browser buffer never triggers a false stall disconnect.
+    let lastActivityAt = Date.now()
+    let idleTimer: NodeJS.Timeout | null = setInterval(() => {
+      if (res.writableNeedDrain) {
+        lastActivityAt = Date.now()
+        return
+      }
+      const stalledMs = Date.now() - lastActivityAt
+      if (stalledMs < idleTimeoutMs) return
+      clearIdleTimer()
+      this.debugLog({
+        level: 'error',
+        subsystem: 'PROXY',
+        action: 'STREAM_IDLE_TIMEOUT',
+        message: `Upstream media body sent 0 bytes for ${(stalledMs / 1000).toFixed(1)}s (itag=${itag}). Terminating stalled socket.`,
+        trigger: `MediaProxy progress-aware idle monitor (${idleTimeoutMs}ms)`,
+        nextStep: 'Socket destroyed; Shaka/recovery will retry cleanly'
+      })
+      console.warn(
+        `[proxy] upstream media body stalled (${idleTimeoutMs}ms with no bytes), terminating connection`
+      )
+      stream.destroy(new Error('upstream body timeout'))
+      res.destroy()
+    }, idleCheckIntervalMs)
+    idleTimer.unref?.()
+
     const clearIdleTimer = (): void => {
       if (idleTimer) {
-        clearTimeout(idleTimer)
+        clearInterval(idleTimer)
         idleTimer = null
       }
     }
 
-    resetIdleTimer()
-    stream.on('data', resetIdleTimer)
+    stream.on('data', () => {
+      lastActivityAt = Date.now()
+    })
     stream.on('end', clearIdleTimer)
     stream.on('close', clearIdleTimer)
     stream.on('error', () => {
@@ -693,8 +1098,8 @@ export class MediaProxy {
       res.destroy()
     })
 
-    if (shouldSlice && rangeStart !== undefined) {
-      const sliceStream = createRangeSliceStream(rangeStart, rangeEnd)
+    if (shouldSlice && sliceBounds) {
+      const sliceStream = createRangeSliceStream(sliceBounds.start, sliceBounds.end)
       sliceStream.on('error', () => {
         clearIdleTimer()
         res.destroy()
@@ -1030,7 +1435,12 @@ export function json3ToVtt(json: CaptionJson): string {
  * (segment URLs, sub-playlist URLs, initialization maps, keys, media tags)
  * route through our local reverse proxy.
  */
-export function rewriteHls(content: string, proxyBase: string, targetUrl: URL): string {
+export function rewriteHls(
+  content: string,
+  proxyBase: string,
+  targetUrl: URL,
+  videoId?: string
+): string {
   const lines = content.split(/\r?\n/)
   const out: string[] = []
 
@@ -1038,33 +1448,42 @@ export function rewriteHls(content: string, proxyBase: string, targetUrl: URL): 
 
   const wrap = (rawUri: string, forceAudio = false): string => {
     const trimmed = rawUri.trim()
-    if (!trimmed || trimmed.startsWith(proxyBase) || trimmed.startsWith('/media')) {
+    if (
+      !trimmed ||
+      trimmed.startsWith(proxyBase) ||
+      trimmed.startsWith('data:') ||
+      trimmed.startsWith('skd:') ||
+      trimmed.startsWith('urn:')
+    ) {
       return trimmed
     }
     try {
       const resolved = new URL(trimmed, targetUrl)
+      if (resolved.protocol !== 'https:' && resolved.protocol !== 'http:') {
+        return trimmed
+      }
       const potParam = targetUrl.searchParams.get('pot')
-      if (potParam && !resolved.searchParams.has('pot') && (resolved.hostname.endsWith('googlevideo.com') || resolved.hostname.endsWith('youtube.com'))) {
+      if (potParam && !resolved.searchParams.has('pot') && isGoogleMediaHost(resolved.hostname)) {
         resolved.searchParams.set('pot', potParam)
       }
       const resolvedStr = resolved.toString()
       const isSegment =
-        resolvedStr.includes('/sq/') ||
-        resolvedStr.includes('/file/seg.ts') ||
-        resolvedStr.includes('/seg.ts') ||
-        resolvedStr.includes('/govp/') ||
-        resolvedStr.includes('/goap/')
+        resolved.pathname.includes('/sq/') ||
+        resolved.pathname.includes('/file/seg.ts') ||
+        resolved.pathname.includes('/seg.ts') ||
+        resolved.pathname.includes('/govp/') ||
+        resolved.pathname.includes('/goap/')
       const isAudio = forceAudio || isAudioPlaylist || isAudioItagUrl(resolvedStr)
 
       let ext = ''
-      if (resolvedStr.includes('.m3u8') && !isSegment) {
+      if (resolved.pathname.endsWith('.m3u8') && !isSegment) {
         ext = '.m3u8'
       } else if (isAudio) {
         ext = '.aac'
       } else {
         ext = '.ts'
       }
-      const vParam = targetUrl.searchParams.get('v') || targetUrl.searchParams.get('id')
+      const vParam = videoId || targetUrl.searchParams.get('v') || targetUrl.searchParams.get('id')
       const vQuery = vParam ? `&v=${encodeURIComponent(vParam)}` : ''
       return `${proxyBase}/media${ext}?u=${encodeURIComponent(resolvedStr)}${vQuery}`
     } catch {
@@ -1112,74 +1531,80 @@ export function rewriteHls(content: string, proxyBase: string, targetUrl: URL): 
  * `<BaseURL>` becomes the resolution base, and both the `<BaseURL>` and the
  * `media`/`init` attributes are wrapped.
  */
-export function rewriteDash(content: string, proxyBase: string, targetUrl: URL): string {
-  // Base for references outside any <Representation> (the MPD's own location).
+export function rewriteDash(
+  content: string,
+  proxyBase: string,
+  targetUrl: URL,
+  videoId?: string
+): string {
+  // Scope-stack bases for <Period>, <AdaptationSet>, and <Representation> so
+  // nested <BaseURL> tags resolve cleanly instead of resetting to documentBase.
   const documentBase = targetUrl.toString()
-  let base = documentBase
+  const baseStack: string[] = [documentBase]
+  const currentBase = (): string => baseStack[baseStack.length - 1] ?? documentBase
+  const setCurrentBase = (next: string): void => {
+    baseStack[baseStack.length - 1] = next
+  }
 
-  const wrap = (raw: string): string => {
-    const trimmed = raw.trim()
-    if (!trimmed || trimmed.startsWith(proxyBase) || trimmed.startsWith('/media')) {
-      return trimmed
+  const wrap = (rawEscaped: string): string => {
+    const trimmed = decodeXmlEntities(rawEscaped.trim())
+    if (!trimmed || trimmed.startsWith(proxyBase)) {
+      return rawEscaped
     }
-    let resolved: string
+    let resolved: URL
     try {
-      if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
-        resolved = trimmed
-      } else if (trimmed.startsWith('//')) {
-        resolved = `https:${trimmed}`
-      } else if (trimmed.startsWith('/')) {
-        resolved = `${new URL(base).origin}${trimmed}`
-      } else {
-        resolved = new URL(trimmed, base).toString()
+      resolved = new URL(trimmed, currentBase())
+      if (resolved.protocol !== 'https:' && resolved.protocol !== 'http:') {
+        return rawEscaped
       }
       let potParam = targetUrl.searchParams.get('pot')
-      if (!potParam && base) {
-        try { potParam = new URL(base).searchParams.get('pot') } catch {}
-      }
-      if (potParam && (resolved.includes('.googlevideo.com') || resolved.includes('.youtube.com')) && !resolved.includes('pot=')) {
+      if (!potParam) {
         try {
-          const u = new URL(resolved)
-          u.searchParams.set('pot', potParam)
-          resolved = u.toString()
-        } catch {}
+          potParam = new URL(currentBase()).searchParams.get('pot')
+        } catch {
+          /* ignore */
+        }
+      }
+      if (potParam && isGoogleMediaHost(resolved.hostname) && !resolved.searchParams.has('pot')) {
+        resolved.searchParams.set('pot', potParam)
       }
     } catch {
-      return trimmed
+      return rawEscaped
     }
-      const vParam = targetUrl.searchParams.get('v') || targetUrl.searchParams.get('id')
-      const vQuery = vParam ? `&v=${encodeURIComponent(vParam)}` : ''
-      return `${proxyBase}/media?u=${encodeURIComponent(resolved)}${vQuery}`
+    const vParam = videoId || targetUrl.searchParams.get('v') || targetUrl.searchParams.get('id')
+    const vQuery = vParam ? `&v=${encodeURIComponent(vParam)}` : ''
+    return encodeXmlEntities(`${proxyBase}/media?u=${encodeURIComponent(resolved.toString())}${vQuery}`)
   }
 
   return content.replace(
-    /<BaseURL>([\s\S]*?)<\/BaseURL>|<Representation\b[^>]*>|<\/Representation>|<SegmentURL\b[^>]*\/?>/g,
-    (match, baseUrl) => {
+    /<BaseURL(\b[^>]*)>([\s\S]*?)<\/BaseURL>|<(Period|AdaptationSet|Representation)\b[^>]*>|<\/(Period|AdaptationSet|Representation)>|<(?:SegmentURL|Initialization|SegmentTemplate)\b[^>]*\/?>/g,
+    (match, baseAttrs: string | undefined, baseUrl: string | undefined, openScope: string | undefined, closeScope: string | undefined) => {
       if (baseUrl !== undefined) {
-        const inner = baseUrl.trim()
+        const inner = decodeXmlEntities(baseUrl.trim())
         if (inner) {
-          // Adopt the *original* googlevideo URL as the resolution base for the
-          // relative <SegmentURL> refs that follow it in this representation.
           try {
-            base = new URL(inner, documentBase).toString()
+            setCurrentBase(new URL(inner, currentBase()).toString())
           } catch {
-            /* keep the previous base */
+            /* keep previous base */
           }
         }
-        return `<BaseURL>${wrap(inner)}</BaseURL>`
+        return `<BaseURL${baseAttrs ?? ''}>${wrap(baseUrl)}</BaseURL>`
       }
-      if (match.startsWith('<Representation')) {
-        // A new representation begins; wait for its own <BaseURL>.
-        base = documentBase
+      if (openScope) {
+        baseStack.push(currentBase())
         return match
       }
-      if (match.startsWith('</')) {
-        base = documentBase
+      if (closeScope) {
+        if (baseStack.length > 1) baseStack.pop()
         return match
       }
       return match.replace(
-        /\b(media|init|index)="([^"]*)"/g,
-        (_m, attr: string, value: string) => `${attr}="${wrap(value)}"`
+        /\b(media|init|index|sourceURL|initialization)="([^"]*)"/g,
+        (_m, attr: string, value: string) => {
+          // Do not wrap DASH template strings containing `$Number$` / `$Time$` placeholders.
+          if (value.includes('$')) return `${attr}="${value}"`
+          return `${attr}="${wrap(value)}"`
+        }
       )
     }
   )

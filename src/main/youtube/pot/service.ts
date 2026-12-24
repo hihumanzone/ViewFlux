@@ -11,7 +11,11 @@ import { ExternalPoProvider } from './externalProvider'
 import { emitPlayerDebugLog } from '../../debugLogger'
 
 const TOKEN_CACHE_TTL_MS = 6 * 3600 * 1000 // 6 hours per video token
+const COLD_START_TTL_MS = 30 * 1000 // Short TTL so playback upgrades quickly once BotGuard is ready
 const MAX_CACHE_SIZE = 150
+const INVALIDATION_COOLDOWN_MS = 5_000
+const MINTER_REFRESH_THRESHOLD = 3
+const MINTER_REFRESH_WINDOW_MS = 60_000
 
 export class PoTokenService {
   private mode: PoTokenMode = 'auto'
@@ -20,6 +24,9 @@ export class PoTokenService {
   private manualVisitorData = ''
 
   private readonly tokenCache = new Map<string, CachedPoToken>()
+  private readonly inFlightMints = new Map<string, Promise<{ token: string | null; source: CachedPoToken['source'] }>>()
+  private readonly lastInvalidationByVideo = new Map<string, number>()
+  private invalidationTimestamps: number[] = []
   private readonly electronMinter = new ElectronPoMinter()
   private externalProvider = new ExternalPoProvider(this.externalUrl)
 
@@ -79,37 +86,76 @@ export class PoTokenService {
    * Retrieves a valid Proof of Origin token bound to the requested video ID.
    */
   async getTokenForVideo(videoId: string): Promise<string | null> {
-    if (this.mode === 'disabled') return null
+    const res = await this.resolveTokenForVideo(videoId, false)
+    return res.token
+  }
 
-    // Check existing valid cache entry
-    const cached = this.tokenCache.get(videoId)
-    if (cached && Date.now() < cached.expiresAt) {
-      // Refresh LRU recency
-      this.tokenCache.delete(videoId)
-      this.tokenCache.set(videoId, cached)
-      emitPlayerDebugLog({
-        level: 'debug',
-        subsystem: 'POTOKEN',
-        action: 'TOKEN_CACHE_HIT',
-        message: `Reusing cached PO token for video=${videoId} (source=${cached.source})`,
-        data: { videoId, source: cached.source }
-      })
-      return cached.token
+  private async resolveTokenForVideo(
+    videoId: string,
+    skipCache: boolean
+  ): Promise<{ token: string | null; source: CachedPoToken['source'] }> {
+    if (this.mode === 'disabled') return { token: null, source: 'coldstart' }
+
+    const now = Date.now()
+    if (!skipCache) {
+      const cached = this.tokenCache.get(videoId)
+      const canUpgradeColdStart =
+        cached?.source === 'coldstart' &&
+        ((this.mode === 'auto' && this.electronMinter.isHealthy) ||
+          (this.mode === 'manual' && Boolean(this.manualToken)))
+      if (cached && now < cached.expiresAt && !canUpgradeColdStart) {
+        // Refresh LRU recency
+        this.tokenCache.delete(videoId)
+        this.tokenCache.set(videoId, cached)
+        emitPlayerDebugLog({
+          level: 'debug',
+          subsystem: 'POTOKEN',
+          action: 'TOKEN_CACHE_HIT',
+          message: `Reusing cached PO token for video=${videoId} (source=${cached.source})`,
+          data: { videoId, source: cached.source }
+        })
+        return { token: cached.token, source: cached.source }
+      }
     }
 
+    // Coalesce concurrent mints for the same videoId so parallel manifest + range
+    // requests never trigger duplicate BotGuard / external HTTP calls.
+    const existing = !skipCache ? this.inFlightMints.get(videoId) : undefined
+    if (existing) return existing
+
+    const task = this.mintFreshToken(videoId, !skipCache)
+    if (!skipCache) {
+      this.inFlightMints.set(videoId, task)
+    }
+    try {
+      return await task
+    } finally {
+      if (!skipCache && this.inFlightMints.get(videoId) === task) {
+        this.inFlightMints.delete(videoId)
+      }
+    }
+  }
+
+  private async mintFreshToken(
+    videoId: string,
+    writeCache: boolean
+  ): Promise<{ token: string | null; source: CachedPoToken['source'] }> {
     // 1. Manual override
     if (this.mode === 'manual' && this.manualToken) {
-      this.cacheToken(videoId, this.manualToken, 'manual')
-      return this.manualToken
+      if (writeCache) this.cacheToken(videoId, this.manualToken, 'manual')
+      this.lastError = null
+      return { token: this.manualToken, source: 'manual' }
     }
 
     // 2. External Provider mode
     if (this.mode === 'external') {
       const extToken = await this.externalProvider.getPoToken(videoId)
       if (extToken) {
-        this.cacheToken(videoId, extToken, 'external')
-        return extToken
+        if (writeCache) this.cacheToken(videoId, extToken, 'external')
+        this.lastError = null
+        return { token: extToken, source: 'external' }
       }
+      this.lastError = 'External PO token provider failed'
       emitPlayerDebugLog({
         level: 'warn',
         subsystem: 'POTOKEN',
@@ -127,7 +173,8 @@ export class PoTokenService {
           const token = await this.electronMinter.mint(videoId)
           const duration = Date.now() - startTime
 
-          this.cacheToken(videoId, token, 'botguard')
+          if (writeCache) this.cacheToken(videoId, token, 'botguard')
+          this.lastError = null
           emitPlayerDebugLog({
             level: 'info',
             subsystem: 'POTOKEN',
@@ -135,7 +182,7 @@ export class PoTokenService {
             message: `Minted BotGuard PO token for video=${videoId} in ${duration}ms`,
             data: { videoId, durationMs: duration, tokenLength: token.length }
           })
-          return token
+          return { token, source: 'botguard' }
         } catch (err) {
           this.lastError = (err as Error).message
           emitPlayerDebugLog({
@@ -152,20 +199,21 @@ export class PoTokenService {
       }
     }
 
-    // 4. Cold-Start Fallback Generator (Instantaneous zero-lag fallback)
+    // 4. Cold-Start Fallback Generator (short TTL so we upgrade immediately once BotGuard is ready)
     const coldToken = createColdStartToken(videoId)
-    // Cold start tokens have a shorter cache life (1 hour) to encourage upgrading to full tokens
-    this.cacheToken(videoId, coldToken, 'coldstart', 3600 * 1000)
+    if (writeCache) {
+      this.cacheToken(videoId, coldToken, 'coldstart', COLD_START_TTL_MS)
+    }
 
     emitPlayerDebugLog({
       level: 'info',
       subsystem: 'POTOKEN',
       action: 'COLD_START_TOKEN_GENERATED',
-      message: `Generated Cold Start PO token for video=${videoId}`,
+      message: `Generated Cold Start PO token for video=${videoId} (upgrades automatically once minter is healthy)`,
       data: { videoId, tokenLength: coldToken.length }
     })
 
-    return coldToken
+    return { token: coldToken, source: 'coldstart' }
   }
 
   /**
@@ -201,9 +249,22 @@ export class PoTokenService {
 
   /**
    * Invalidates a token (e.g. upon receiving an upstream 403 on googlevideo.com).
+   * Rate-limited per videoId so parallel range requests don't cause invalidation
+   * storms; repeated 403s across the session refresh the BotGuard integrity VM.
    */
   invalidateToken(videoId: string): void {
+    const now = Date.now()
+    const lastForVideo = this.lastInvalidationByVideo.get(videoId) ?? 0
+    if (now - lastForVideo < INVALIDATION_COOLDOWN_MS) {
+      return
+    }
+    this.lastInvalidationByVideo.set(videoId, now)
     this.tokenCache.delete(videoId)
+    this.invalidationTimestamps = this.invalidationTimestamps.filter(
+      (ts) => now - ts < MINTER_REFRESH_WINDOW_MS
+    )
+    this.invalidationTimestamps.push(now)
+
     emitPlayerDebugLog({
       level: 'warn',
       subsystem: 'POTOKEN',
@@ -211,6 +272,22 @@ export class PoTokenService {
       message: `Invalidated PO token for video=${videoId}`,
       trigger: '403 Forbidden or manual refresh'
     })
+
+    if (
+      this.mode === 'auto' &&
+      this.challengeFetcher &&
+      this.invalidationTimestamps.length >= MINTER_REFRESH_THRESHOLD
+    ) {
+      this.invalidationTimestamps = []
+      emitPlayerDebugLog({
+        level: 'warn',
+        subsystem: 'POTOKEN',
+        action: 'MINTER_INTEGRITY_REFRESH',
+        message: 'Repeated 403 invalidations detected — refreshing BotGuard integrity token in background',
+        trigger: `>= ${MINTER_REFRESH_THRESHOLD} invalidations within ${MINTER_REFRESH_WINDOW_MS / 1000}s`
+      })
+      void this.electronMinter.initialize(this.challengeFetcher, true).catch(() => {})
+    }
   }
 
   private cacheToken(
@@ -219,16 +296,24 @@ export class PoTokenService {
     source: CachedPoToken['source'],
     ttl = TOKEN_CACHE_TTL_MS
   ): void {
+    const now = Date.now()
     this.tokenCache.set(videoId, {
       token,
       source,
-      createdAt: Date.now(),
-      expiresAt: Date.now() + ttl
+      createdAt: now,
+      expiresAt: now + ttl
     })
-    this.mintedCount++
-    this.lastMintedAt = Date.now()
+    if (source === 'botguard' || source === 'external') {
+      this.mintedCount++
+      this.lastMintedAt = now
+    }
 
-    // Prune oldest entries when cache exceeds capacity
+    // Sweep expired entries before evicting valid LRU entries.
+    if (this.tokenCache.size > MAX_CACHE_SIZE) {
+      for (const [k, v] of this.tokenCache) {
+        if (now >= v.expiresAt) this.tokenCache.delete(k)
+      }
+    }
     while (this.tokenCache.size > MAX_CACHE_SIZE) {
       const first = this.tokenCache.keys().next().value
       if (!first) break
@@ -243,10 +328,10 @@ export class PoTokenService {
 
     if (this.mode === 'auto') {
       activeProvider = hasIntegrity ? 'Native Chromium BotGuard' : 'Cold-Start Fallback (Minter Warming)'
-      healthy = true
+      healthy = hasIntegrity || !this.electronMinter.lastError
     } else if (this.mode === 'external') {
       activeProvider = `External (${this.externalUrl})`
-      healthy = true
+      healthy = !this.lastError
     } else if (this.mode === 'manual') {
       activeProvider = 'Manual Override'
       healthy = Boolean(this.manualToken)
@@ -273,12 +358,10 @@ export class PoTokenService {
     durationMs: number
   }> {
     const start = Date.now()
-    this.tokenCache.delete(videoId)
-    const token = (await this.getTokenForVideo(videoId)) ?? ''
-    const entry = this.tokenCache.get(videoId)
+    const result = await this.resolveTokenForVideo(videoId, true)
     return {
-      token,
-      source: entry?.source ?? 'unknown',
+      token: result.token ?? '',
+      source: result.source,
       durationMs: Date.now() - start
     }
   }

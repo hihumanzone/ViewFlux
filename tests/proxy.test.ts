@@ -64,12 +64,20 @@ test('rewriteDash rewrites BaseURL and relative SegmentURL per representation an
   const targetUrl = new URL('https://www.youtube.com/api/manifest/dash/id/test?v=vid99')
   const out = rewriteDash(mpd, proxyBase, targetUrl)
 
-  const matches = [...out.matchAll(/(?:<BaseURL>|(?:media|init)=")([^"<]+)/g)].map((m) => m[1])
-  assert.equal(matches.length, 4)
+  // Must emit valid XML-escaped `&amp;v=` rather than raw `&v=`.
+  assert.ok(out.includes('&amp;v=vid99'))
+  assert.ok(!out.includes('&v=vid99'))
 
-  const [rep1Base, rep1Media, rep1Init, rep2Media] = matches.map((m) => new URL(m))
+  const decodeXml = (s: string): string => s.replace(/&amp;/g, '&')
+  const matches = [...out.matchAll(/(?:<BaseURL>|(?:media|init|sourceURL)=")([^"<]+)/g)].map((m) =>
+    decodeXml(m[1])
+  )
+  assert.equal(matches.length, 5)
+
+  const [rep1Base, rep1InitEl, rep1Media, rep1Init, rep2Media] = matches.map((m) => new URL(m))
   assert.equal(rep1Base.searchParams.get('v'), 'vid99')
   assert.equal(rep1Media.searchParams.get('v'), 'vid99')
+  assert.equal(new URL(rep1InitEl.searchParams.get('u')!).pathname, '/init.mp4')
   const innerMedia = new URL(rep1Media.searchParams.get('u')!)
   assert.equal(innerMedia.origin, 'https://rr1---sn.googlevideo.com')
   assert.equal(innerMedia.pathname, '/sq/1')
