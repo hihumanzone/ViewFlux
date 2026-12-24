@@ -406,6 +406,13 @@ export interface PoTokenStatus {
   lastError: string | null
 }
 
+export interface WindowBounds {
+  width: number
+  height: number
+  x?: number
+  y?: number
+}
+
 export interface AppData {
   history: HistoryEntry[]
   playlists: Playlist[]
@@ -414,6 +421,7 @@ export interface AppData {
   savedChannels: SavedChannel[]
   channelFolders: ChannelFolder[]
   windowMaximized?: boolean
+  windowBounds?: WindowBounds
 }
 
 export const ACCENTS: { id: string; label: string; color: string; lightColor: string }[] =
@@ -592,7 +600,8 @@ export interface AppApi {
 
   openExternal(url: string): Promise<void>
   exportData(): Promise<string>
-  importData(json: string): Promise<DataImportResult>
+  previewImportData(json: string): Promise<DataImportPreview>
+  importData(json: string, mode?: ImportMode): Promise<DataImportResult>
 
   checkForUpdates(): Promise<UpdaterStatus>
   installUpdate(): Promise<void>
@@ -606,12 +615,27 @@ export interface AppApi {
   onWindowMaximizedChange?: (callback: (maximized: boolean) => void) => () => void
   setWindowTheme?: (theme: ThemeId, darkTint: DarkTintId) => Promise<void>
   onPlayerDebugLog?: (callback: (entry: PlaybackLogEntry) => void) => () => void
+  setDebugConsoleActive?: (active: boolean) => Promise<PlaybackLogEntry[]>
 
   getPoTokenStatus(): Promise<PoTokenStatus>
   refreshPoToken(): Promise<boolean>
   testPoToken(videoId?: string): Promise<{ token: string; source: string; durationMs: number }>
 
   platform: 'win32' | 'darwin' | 'linux' | string
+}
+
+export type ImportMode = 'merge' | 'replace'
+
+export interface DataImportPreview {
+  valid: boolean
+  error?: string
+  schemaVersion?: number | null
+  stats?: {
+    playlists: number
+    savedChannels: number
+    history: number
+    folders: number
+  }
 }
 
 export interface DataImportResult {

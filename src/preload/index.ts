@@ -3,17 +3,18 @@ import type {
   AppApi,
   ChannelSort,
   HistoryEntry,
+  ImportMode,
+  PlaybackLogEntry,
   PlaylistSource,
   PlaylistVideo,
   SavedChannel,
   SearchFilter,
   Settings,
-  PlaybackLogEntry
+  UpdaterStatus
 } from '../shared/types'
 
 const api: AppApi = {
-  search: (query: string, filter: SearchFilter) =>
-    ipcRenderer.invoke('search', query, filter),
+  search: (query: string, filter: SearchFilter) => ipcRenderer.invoke('search', query, filter),
   searchMore: (token: string) => ipcRenderer.invoke('search:more', token),
   suggestions: (query: string) => ipcRenderer.invoke('suggestions', query),
   getVideo: (videoId: string) => ipcRenderer.invoke('video:get', videoId),
@@ -30,8 +31,7 @@ const api: AppApi = {
   getChannelLiveStreams: (id: string) => ipcRenderer.invoke('channel:live', id),
   channelLiveStreamsMore: (token: string) => ipcRenderer.invoke('channel:live-more', token),
   getChannelPlaylists: (id: string) => ipcRenderer.invoke('channel:playlists', id),
-  channelPlaylistsMore: (token: string) =>
-    ipcRenderer.invoke('channel:playlists-more', token),
+  channelPlaylistsMore: (token: string) => ipcRenderer.invoke('channel:playlists-more', token),
   getChannelReleases: (id: string) => ipcRenderer.invoke('channel:releases', id),
   channelReleasesMore: (token: string) => ipcRenderer.invoke('channel:releases-more', token),
   getChannelAbout: (id: string) => ipcRenderer.invoke('channel:about', id),
@@ -48,26 +48,26 @@ const api: AppApi = {
     ipcRenderer.invoke('channels:saved:remove', channelId),
 
   getChannelFolders: () => ipcRenderer.invoke('channels:folders:get'),
-  createChannelFolder: (name: string) =>
-    ipcRenderer.invoke('channels:folders:create', name),
+  createChannelFolder: (name: string) => ipcRenderer.invoke('channels:folders:create', name),
   renameChannelFolder: (id: string, name: string) =>
     ipcRenderer.invoke('channels:folders:rename', id, name),
-  deleteChannelFolder: (id: string) =>
-    ipcRenderer.invoke('channels:folders:delete', id),
+  deleteChannelFolder: (id: string) => ipcRenderer.invoke('channels:folders:delete', id),
 
   getSavedChannelsFeed: (channelIds: string[], maxAgeDays?: number, requestId?: string) =>
     ipcRenderer.invoke('channels:feed', channelIds, maxAgeDays, requestId),
 
   getChannelAvatars: (ids: string[]) => ipcRenderer.invoke('channel:avatar', ids),
   onFeedProgress: (requestId: string, onProgress: (done: number, total: number) => void) => {
-    // Listener is filtered by request id here rather than in the renderer, so
-    // a component that unmounts mid-fetch simply stops being handed events and
-    // its own cleanup has nothing left to do beyond removing this one listener.
-    const listener = (
-      _event: Electron.IpcRendererEvent,
-      payload: { requestId: string; done: number; total: number }
-    ): void => {
-      if (payload?.requestId === requestId) onProgress(payload.done, payload.total)
+    const listener = (_event: Electron.IpcRendererEvent, payload: unknown): void => {
+      if (!payload || typeof payload !== 'object') return
+      const p = payload as { requestId?: unknown; done?: unknown; total?: unknown }
+      if (
+        p.requestId === requestId &&
+        typeof p.done === 'number' &&
+        typeof p.total === 'number'
+      ) {
+        onProgress(p.done, p.total)
+      }
     }
     ipcRenderer.on('channels:feed-progress', listener)
     return () => {
@@ -106,14 +106,15 @@ const api: AppApi = {
 
   openExternal: (url: string) => ipcRenderer.invoke('app:open-external', url),
   exportData: () => ipcRenderer.invoke('data:export'),
-  importData: (json: string) => ipcRenderer.invoke('data:import', json),
+  previewImportData: (json: string) => ipcRenderer.invoke('data:preview-import', json),
+  importData: (json: string, mode?: ImportMode) => ipcRenderer.invoke('data:import', json, mode),
 
   checkForUpdates: () => ipcRenderer.invoke('updater:check'),
   installUpdate: () => ipcRenderer.invoke('updater:install'),
   getUpdaterStatus: () => ipcRenderer.invoke('updater:get-status'),
-  onUpdaterStatus: (callback) => {
-    const listener = (_e: Electron.IpcRendererEvent, status: unknown): void => {
-      callback(status as any)
+  onUpdaterStatus: (callback: (status: UpdaterStatus) => void) => {
+    const listener = (_e: Electron.IpcRendererEvent, status: UpdaterStatus): void => {
+      callback(status)
     }
     ipcRenderer.on('updater:status', listener)
     return () => {
@@ -144,6 +145,7 @@ const api: AppApi = {
       ipcRenderer.removeListener('player:debug-log', listener)
     }
   },
+  setDebugConsoleActive: (active: boolean) => ipcRenderer.invoke('debug:set-active', active),
 
   getPoTokenStatus: () => ipcRenderer.invoke('pot:status'),
   refreshPoToken: () => ipcRenderer.invoke('pot:refresh'),

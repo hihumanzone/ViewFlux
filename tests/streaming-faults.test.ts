@@ -8,7 +8,7 @@ import {
   parseRangeRequest,
   parseRetryAfterMs,
   resolveRangeSlice
-} from '../src/main/proxyPolicy'
+} from '../src/main/proxy/policy'
 import {
   MAX_REFRESHES_PER_WINDOW,
   StreamRegistry,
