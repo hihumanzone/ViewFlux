@@ -151,3 +151,61 @@ test('MediaProxy serves manifests and rejects missing, malformed, and disallowed
   assert.equal((await fetch(`${baseUrl}/unknown`)).status, 404)
   assert.equal((await fetch(`${baseUrl}/media`, { method: 'OPTIONS' })).status, 204)
 })
+
+test('MediaProxy enforces per-session path token and rejects spoofed Host header', async (t) => {
+  const proxy = new MediaProxy({
+    getManifest: async () => '<MPD><BaseURL>https://rr1.googlevideo.com/videoplayback</BaseURL></MPD>'
+  })
+  const baseUrl = await proxy.start()
+  t.after(() => proxy.stop())
+
+  const parsed = new URL(baseUrl)
+  // Missing session token prefix must fail closed.
+  const noTokenRes = await fetch(`${parsed.origin}/manifest?id=dash1`)
+  assert.ok(noTokenRes.status === 403 || noTokenRes.status === 404)
+
+  // Spoofed Host header (DNS rebinding) must be rejected.
+  const http = await import('node:http')
+  const spoofStatus = await new Promise<number>((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: Number(parsed.port),
+        path: `${parsed.pathname}/manifest?id=dash1`,
+        headers: { Host: 'evil.example.com' }
+      },
+      (res) => {
+        res.resume()
+        resolve(res.statusCode ?? 0)
+      }
+    )
+    req.on('error', reject)
+    req.end()
+  })
+  assert.equal(spoofStatus, 403)
+})
+
+test('json3ToVtt escapes WEBVTT/arrow sequences and rolls over millisecond rounding cleanly', () => {
+  const vtt = json3ToVtt({
+    events: [
+      { tStartMs: 59999.6, dDurationMs: 1000, segs: [{ utf8: 'a --> b' }] },
+      { tStartMs: 65000, dDurationMs: 500, segs: [{ utf8: 'WEBVTT\n\nline' }] }
+    ]
+  })
+  assert.ok(vtt.includes('00:01:00.000 --> 00:01:01.000'))
+  assert.ok(!vtt.includes('a --> b'))
+})
+
+test('rewriteDash rewrites SegmentBase indexRange/initialization URLs inside BaseURL representation', () => {
+  const mpd = [
+    '<MPD>',
+    '<Period><AdaptationSet><Representation id="1">',
+    '<BaseURL>https://rr1---sn.googlevideo.com/videoplayback?itag=137</BaseURL>',
+    '<SegmentBase indexRange="0-999"><Initialization sourceURL="init.seg"/></SegmentBase>',
+    '</Representation></AdaptationSet></Period>',
+    '</MPD>'
+  ].join('\n')
+  const out = rewriteDash(mpd, 'http://127.0.0.1:45678/tok', new URL('https://www.youtube.com/manifest?v=vid1'))
+  assert.ok(out.includes('http://127.0.0.1:45678/tok/media?u='))
+  assert.ok(out.includes('sourceURL="http://127.0.0.1:45678/tok/media?u='))
+})

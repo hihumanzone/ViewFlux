@@ -1,19 +1,15 @@
 ---
 name: Playwright-Not-Available
-description: This project drives UI verification through the browser MCP tools, not Playwright
+description: This project drives UI verification through the browser MCP tools, not a Playwright test dependency
 ---
 
-# Playwright is not installed here
+# Playwright is not a project dependency
 
-This repo has no Playwright dependency and no test runner. `npx playwright` /
-`npx @playwright/test` / `playwright.config.ts` are not part of the toolchain and
-should not be introduced for verification.
+This repo has no Playwright dependency or `@playwright/test` runner. Do not introduce
+Playwright config files or E2E test runner dependencies into `package.json`.
 
-Use the `browser.*` MCP tools against the throwaway preview harness instead —
-see [[Temporary-Preview-Harness]] for how to stand it up and the gotchas
-(stale React state after `click()`, `tabs.focus` before screenshots, never
-`remove()`-ing a React portal).
-
-For DOM/behaviour assertions, `browser.evaluate` with an async page script is the
-workhorse; for hover states use `browser.snapshot` to get an element ref, then
-`browser.hover`, then read `getComputedStyle`.
+For visual verification, start a temporary Vite preview server using an untracked
+scratch config/entry (never leave preview harnesses tracked inside `src/renderer/`)
+and drive inspection via the `playwright-edge` MCP tools (`browser_navigate`,
+`browser_resize`, `browser_evaluate`, `browser_take_screenshot`), then delete any
+temporary files and stop the server when done.

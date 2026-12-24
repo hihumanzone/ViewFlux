@@ -94,13 +94,10 @@ test('Store recovers from backup when primary JSON is corrupted and round-trips 
     title: 'Saved Channel',
     handle: '@saved',
     avatar: null,
-    banner: null,
-    subscriberCountText: '10K',
-    addedAt: 1700000000000,
+    savedAt: 1700000000000,
     folderId: null,
-    isFavorite: true,
-    latestVideos: [],
-    lastRefreshedAt: null
+    labels: [],
+    isFavorite: true
   })
   store1.createPlaylistWithVideos('', [makeVideo('v9', 'Fallback Title Test')])
   await store1.flush()
@@ -130,4 +127,77 @@ test('Store recovers from backup when primary JSON is corrupted and round-trips 
   assert.equal(okResult.success, true)
   assert.equal(okResult.stats?.savedChannels, 1)
   assert.equal(okResult.stats?.playlists, 1)
+})
+
+test('Store honors saveSearchHistory=false, maxWatchHistory=0, and validates backup preview/merge/replace', async (t) => {
+  const dir = createTempDir(t)
+  const store = new Store({ userDataDir: dir })
+  await store.ready()
+
+  // Search history toggle off should block recording new entries.
+  const current = store.getSettings()
+  store.saveSettings({ ...current, saveSearchHistory: false, maxWatchHistory: 0 })
+  store.addSearchHistory('should not be saved')
+  assert.equal(store.getSearchHistory().length, 0)
+
+  // maxWatchHistory=0 means disable retention rather than silently coercing to 500.
+  store.addHistory({
+    videoId: 'zero1',
+    title: 'Zero Limit Video',
+    author: 'Author',
+    authorId: null,
+    authorAvatar: null,
+    duration: 60,
+    position: 0,
+    watchedAt: 1700000000000,
+    thumbnail: 'https://i.ytimg.com/vi/zero1/mqdefault.jpg',
+    viewCount: null,
+    published: null,
+    publishTimestamp: null,
+    isLive: false,
+    isPremiere: false
+  })
+  assert.equal(store.getHistory().length, 0)
+
+  // Reject non-ViewFlux, array, and empty JSON backups cleanly.
+  assert.equal(store.previewImportData('[]').valid, false)
+  assert.equal(store.previewImportData('{}').valid, false)
+  assert.equal(
+    store.previewImportData(JSON.stringify({ app: 'OtherApp', data: { playlists: [] } })).valid,
+    false
+  )
+
+  // Seed one local playlist, then merge a backup containing a second playlist.
+  store.createPlaylistWithVideos('Existing', [makeVideo('e1', 'Existing Video')])
+  const incoming = JSON.stringify({
+    app: 'ViewFlux',
+    schemaVersion: 1,
+    data: {
+      playlists: [
+        {
+          id: 'pl-incoming',
+          kind: 'local',
+          name: 'Incoming',
+          createdAt: 1700000000000,
+          videos: [makeVideo('i1', 'Incoming Video')]
+        }
+      ],
+      savedChannels: [],
+      history: []
+    }
+  })
+
+  const preview = store.previewImportData(incoming)
+  assert.equal(preview.valid, true)
+  assert.equal(preview.schemaVersion, 1)
+  assert.equal(preview.stats?.playlists, 1)
+
+  const merged = await store.importData(incoming, 'merge')
+  assert.equal(merged.success, true)
+  assert.equal(store.getPlaylists().length, 2)
+
+  const replaced = await store.importData(incoming, 'replace')
+  assert.equal(replaced.success, true)
+  assert.equal(store.getPlaylists().length, 1)
+  assert.equal(store.getPlaylists()[0]?.name, 'Incoming')
 })

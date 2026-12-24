@@ -11,7 +11,7 @@ registerHooks({
   resolve(specifier, context, nextResolve) {
     if (
       (specifier.startsWith('./') || specifier.startsWith('../')) &&
-      !/\.[a-z0-9]+$/i.test(specifier) &&
+      !/\.(ts|tsx|js|jsx|mjs|cjs|json)$/i.test(specifier) &&
       context.parentURL?.startsWith('file:')
     ) {
       const base = pathResolve(fileURLToPath(context.parentURL), '..', specifier)
