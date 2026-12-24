@@ -1,49 +1,71 @@
 import { randomUUID } from 'node:crypto'
 import type { ContinuationEntry } from './types'
 
+const DEFAULT_TOKEN_TTL_MS = 30 * 60 * 1000
+const MAX_TOKENS = 120
+
+interface StoredEntry {
+  entry: ContinuationEntry
+  expiresAt: number
+}
+
 export class TokenStore {
-  private readonly continuations = new Map<string, ContinuationEntry>()
+  private readonly continuations = new Map<string, StoredEntry>()
   private readonly inFlight = new Map<string, Promise<unknown>>()
 
   set(entry: ContinuationEntry): string {
     const token = randomUUID()
-    this.continuations.set(token, entry)
+    this.continuations.set(token, { entry, expiresAt: Date.now() + DEFAULT_TOKEN_TTL_MS })
     this.prune()
     return token
   }
 
-  get(token: string): ContinuationEntry | undefined {
-    return this.continuations.get(token)
-  }
-
-  delete(token: string): boolean {
-    return this.continuations.delete(token)
-  }
-
   /**
-   * Executes a continuation lookup at most once for duplicate overlapping triggers
-   * (e.g. rapid IntersectionObserver fires), sharing the in-flight promise and
-   * invalidating the token once settled.
+   * Executes a continuation lookup once per overlapping trigger. Tokens are
+   * deleted only after a successful fetch (or kind mismatch), so transient
+   * network errors can be retried cleanly by the caller.
    */
   consumeOnce<T>(
     token: string,
     runner: (entry: ContinuationEntry) => Promise<T>,
-    empty: () => T
+    empty: () => T,
+    expectedKind?: ContinuationEntry['kind']
   ): Promise<T> {
     const pending = this.inFlight.get(token) as Promise<T> | undefined
     if (pending) return pending
-    const entry = this.continuations.get(token)
-    if (!entry) return Promise.resolve(empty())
-    const task = runner(entry).finally(() => {
-      this.continuations.delete(token)
-      this.inFlight.delete(token)
-    })
+    const stored = this.continuations.get(token)
+    if (!stored || Date.now() >= stored.expiresAt) {
+      if (stored) this.continuations.delete(token)
+      return Promise.resolve(empty())
+    }
+    if (expectedKind && stored.entry.kind !== expectedKind) {
+      return Promise.resolve(empty())
+    }
+    const task = runner(stored.entry)
+      .then((result) => {
+        this.continuations.delete(token)
+        return result
+      })
+      .finally(() => {
+        this.inFlight.delete(token)
+      })
     this.inFlight.set(token, task)
     return task
   }
 
+  clear(): void {
+    this.continuations.clear()
+    this.inFlight.clear()
+  }
+
   private prune(): void {
-    while (this.continuations.size > 60) {
+    const now = Date.now()
+    if (this.continuations.size > MAX_TOKENS) {
+      for (const [k, v] of this.continuations) {
+        if (now >= v.expiresAt) this.continuations.delete(k)
+      }
+    }
+    while (this.continuations.size > MAX_TOKENS) {
       const first = this.continuations.keys().next().value
       if (!first) break
       this.continuations.delete(first)

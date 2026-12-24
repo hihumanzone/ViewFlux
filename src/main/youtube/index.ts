@@ -11,6 +11,7 @@ import type {
   VideoSummary
 } from '../../shared/types'
 import { StreamRegistry, type RefreshStreamOptions, type RefreshStreamResult } from '../streamRegistry'
+import { onClientReset } from './client'
 import { ChannelService } from './channel'
 import { ManifestService } from './manifest'
 import { PlaylistService } from './playlist'
@@ -34,6 +35,9 @@ export class YoutubeService {
     this.playlistService = new PlaylistService(this.tokens)
     this.videoService = new VideoService(streamRegistry)
     this.manifestService = new ManifestService(this.videoService, streamRegistry)
+    onClientReset(() => {
+      this.tokens.clear()
+    })
   }
 
   setProxyBase(base: string): void {

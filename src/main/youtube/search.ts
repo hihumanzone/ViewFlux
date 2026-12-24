@@ -1,11 +1,26 @@
 import type { PlaylistSummary, SearchFilter, SearchItem, SearchPage, VideoSummary } from '../../shared/types'
 import { getClient } from './client'
-import { dedupe, isLockup, isRadioItem, toChannelSummary, toMusicAlbumSummary, toMusicSearchItem, toPlaylistSummary, toSummary, toLockupVideo } from './mappers'
+import {
+  PLAYLIST_LOCKUP_TYPES,
+  PLAYLIST_NODE_TYPES,
+  dedupe,
+  isLockup,
+  isRadioItem,
+  toChannelSummary,
+  toLockupVideo,
+  toMusicAlbumSummary,
+  toMusicSearchItem,
+  toPlaylistSummary
+} from './mappers'
 import type { TokenStore } from './tokens'
 import type { Continuable, ContinuationEntry } from './types'
 
 export class SearchService {
-  constructor(private readonly tokens: TokenStore) {}
+  private readonly tokens: TokenStore
+
+  constructor(tokens: TokenStore) {
+    this.tokens = tokens
+  }
 
   async search(query: string, filter: SearchFilter = 'all'): Promise<SearchPage> {
     const yt = await getClient()
@@ -14,9 +29,8 @@ export class SearchService {
 
     if (filter === 'music') {
       const feed = (await yt.music.search(q)) as unknown as Continuable
-      const nodes = this.allMusicItems(feed)
       const items: SearchItem[] = []
-      for (const node of nodes) {
+      for (const node of this.allMusicItems(feed)) {
         const item = toMusicSearchItem(node)
         if (item) items.push(item)
       }
@@ -30,10 +44,12 @@ export class SearchService {
 
     if (filter === 'albums') {
       const feed = (await yt.music.search(q, { type: 'album' })) as unknown as Continuable
-      const items = this.musicItems(feed)
-        .map((n) => toMusicAlbumSummary(n))
-        .filter((i): i is PlaylistSummary => i !== null)
-        .map((p): SearchItem => ({ type: 'playlist', ...p }))
+      const items = dedupe(
+        this.musicItems(feed)
+          .map((n) => toMusicAlbumSummary(n))
+          .filter((i): i is PlaylistSummary => i !== null)
+          .map((p): SearchItem => ({ type: 'playlist', ...p }))
+      )
       return {
         items,
         continuation: feed.has_continuation
@@ -60,9 +76,8 @@ export class SearchService {
             ? 'search:playlists'
             : 'search:all'
 
-    const items = this.searchItems(results.results, kind)
     return {
-      items,
+      items: this.searchItems(results.results, kind),
       continuation: results.has_continuation
         ? this.tokens.set({ kind, feed: results as unknown as Continuable })
         : null
@@ -83,12 +98,12 @@ export class SearchService {
         const a = toMusicAlbumSummary(node)
         if (a) items.push({ type: 'playlist', ...a })
       }
-      return items
+      return dedupe(items)
     }
     for (const node of nodes) {
       const type = (node as { type?: string })?.type
       if (kind === 'search:videos') {
-        const v = toSummary(node)
+        const v = toLockupVideo(node)
         if (v) items.push({ type: 'video', ...v })
       } else if (kind === 'search:channels') {
         const c = toChannelSummary(node)
@@ -97,23 +112,24 @@ export class SearchService {
         const p = toPlaylistSummary(node)
         if (p && !isRadioItem(p.id, p.title, p.author)) items.push({ type: 'playlist', ...p })
       } else {
-        // Mixed results: map by node type, skip shelves and promotions.
         if (type === 'Video' || type === 'GridVideo' || type === 'Movie') {
-          const v = toSummary(node)
+          const v = toLockupVideo(node)
           if (v) items.push({ type: 'video', ...v })
         } else if (type === 'Channel' || type === 'GridChannel') {
           const c = toChannelSummary(node)
           if (c) items.push({ type: 'channel', ...c })
+        } else if (type && PLAYLIST_NODE_TYPES.includes(type)) {
+          const p = toPlaylistSummary(node)
+          if (p && !isRadioItem(p.id, p.title, p.author)) items.push({ type: 'playlist', ...p })
         } else if (isLockup(node)) {
-          const mapped =
-            node.content_type === 'PLAYLIST' || node.content_type === 'ALBUM'
-              ? toPlaylistSummary(node)
-              : toLockupVideo(node)
+          const mapped = PLAYLIST_LOCKUP_TYPES.includes(node.content_type)
+            ? toPlaylistSummary(node)
+            : toLockupVideo(node)
           if (mapped) {
             if ('videoId' in mapped) {
               items.push({ type: 'video', ...(mapped as VideoSummary) })
             } else if (!isRadioItem(mapped.id, mapped.title, mapped.author)) {
-              items.push({ type: 'playlist', ...(mapped as any) })
+              items.push({ type: 'playlist', ...mapped })
             }
           }
         }
@@ -122,34 +138,31 @@ export class SearchService {
     return dedupe(items)
   }
 
-  /** Extracts all MusicCardShelf and MusicResponsiveListItem items from standard YT music search. */
   private allMusicItems(feed: unknown): unknown[] {
     const contents = (feed as { contents?: unknown[] })?.contents
     if (!Array.isArray(contents)) return []
     const out: unknown[] = []
     for (const section of contents) {
       if (!section || typeof section !== 'object') continue
-      const s = section as any
+      const s = section as { type?: string; contents?: unknown[] }
       if (s.type === 'MusicCardShelf') {
         out.push(s)
       } else if (Array.isArray(s.contents)) {
-        for (const item of s.contents) {
-          out.push(item)
-        }
+        out.push(...s.contents)
       }
     }
     return out
   }
 
-  /** Extracts MusicResponsiveListItem arrays from music search / continuations. */
   private musicItems(feed: unknown): unknown[] {
     const contents = (feed as { contents?: unknown })?.contents
     if (Array.isArray(contents)) {
+      const out: unknown[] = []
       for (const node of contents) {
         const inner = (node as { contents?: unknown[] })?.contents
-        if (Array.isArray(inner)) return inner
+        if (Array.isArray(inner)) out.push(...inner)
       }
-      return []
+      return out
     }
     const inner = (contents as { contents?: unknown[] })?.contents
     return Array.isArray(inner) ? inner : []
@@ -179,9 +192,12 @@ export class SearchService {
   }
 
   async suggestions(query: string): Promise<string[]> {
-    const yt = await getClient()
+    const q = query.trim()
+    if (!q) return []
     try {
-      return await yt.getSearchSuggestions(query)
+      const yt = await getClient()
+      const res = await yt.getSearchSuggestions(q)
+      return Array.isArray(res) ? res.filter((s): s is string => typeof s === 'string') : []
     } catch {
       return []
     }

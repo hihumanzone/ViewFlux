@@ -16,25 +16,29 @@ export function safeText(value: unknown, depth = 0): string {
         .join('')
     }
     if (typeof v.simpleText === 'string') return v.simpleText
-    if (typeof v.toString === 'function') {
-      const out = String(v)
-      if (out && out !== '[object Object]') return out
+    if (typeof v.toString === 'function' && v.toString !== Object.prototype.toString) {
+      try {
+        const out = String(v)
+        if (out && out !== '[object Object]') return out
+      } catch {
+        return ''
+      }
     }
   }
   return ''
 }
 
 const AGO_REGEX =
-  /(\d+)\s*(years?|yrs?|y|months?|mo|weeks?|w|days?|d|hours?|h|minutes?|min|m|seconds?|s)\b/i
+  /(\d+)\s*(years?|yrs?|y|months?|mo|weeks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\s+ago\b/i
 
 const AGO_DAYS_MULTIPLIER: Record<string, number> = {
   y: 365, yr: 365, yrs: 365, year: 365, years: 365,
   mo: 30, month: 30, months: 30,
   w: 7, week: 7, weeks: 7,
   d: 1, day: 1, days: 1,
-  h: 1 / 24, hour: 1 / 24, hours: 1 / 24,
-  m: 1 / 1440, min: 1 / 1440, minute: 1 / 1440, minutes: 1 / 1440,
-  s: 1 / 86400, sec: 1 / 86400, second: 1 / 86400, seconds: 1 / 86400
+  h: 1 / 24, hr: 1 / 24, hrs: 1 / 24, hour: 1 / 24, hours: 1 / 24,
+  m: 1 / 1440, min: 1 / 1440, mins: 1 / 1440, minute: 1 / 1440, minutes: 1 / 1440,
+  s: 1 / 86400, sec: 1 / 86400, secs: 1 / 86400, second: 1 / 86400, seconds: 1 / 86400
 }
 
 /** Parses relative dates ("5d ago", "2mo ago", "13 years ago") into days. */

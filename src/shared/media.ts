@@ -9,20 +9,30 @@
  */
 
 /**
- * Audio-only itags YouTube serves for the primary audio rendition.
- * 139/140 are AAC in an MP4 container, 233/234 are Opus-only; all four are
- * muxed by us rather than by YouTube.
+ * Audio-only itags YouTube serves for the primary audio rendition:
+ * 139/140 = MP4 AAC, 233/234 = HLS AAC, 249/250/251 = WebM Opus.
  */
-export const AUDIO_ITAGS: readonly number[] = [233, 234, 139, 140]
+export const AUDIO_ITAGS: readonly number[] = [233, 234, 139, 140, 249, 250, 251]
 
 const ITAG_ALTERNATION = AUDIO_ITAGS.join('|')
-const AUDIO_ITAG_PATH = new RegExp(`/itag/(?:${ITAG_ALTERNATION})/`)
-const AUDIO_ITAG_QUERY = new RegExp(`[?&]itag=(?:${ITAG_ALTERNATION})\\b`)
+const AUDIO_ITAG_PATH = new RegExp(`/itag/(${ITAG_ALTERNATION})(?:/|$)`)
+
+function parseQueryItag(href: string): number | null {
+  try {
+    const parsed = new URL(href, 'https://example.invalid')
+    const raw = parsed.searchParams.get('itag')
+    if (!raw || !/^\d+$/.test(raw)) return null
+    const value = Number.parseInt(raw, 10)
+    return AUDIO_ITAGS.includes(value) ? value : null
+  } catch {
+    return null
+  }
+}
 
 /**
- * True when `href` points at a YouTube audio rendition. Matches both the
- * `/itag/<n>/` path form and the `?itag=<n>` query form, which YouTube uses
- * interchangeably depending on which CDN and container it picked.
+ * True when `href` points at a YouTube audio rendition. Matches `/itag/<n>/`
+ * path segments, top-level `?itag=<n>` query params (never nested redirect
+ * URLs), and `/goap/` / `/sgoap/` paths.
  */
 export function isAudioItagUrl(href: string): boolean {
   if (href.includes('/sgovp/') || href.includes('/govp/')) {
@@ -32,18 +42,19 @@ export function isAudioItagUrl(href: string): boolean {
     href.includes('/goap/') ||
     href.includes('/sgoap/') ||
     AUDIO_ITAG_PATH.test(href) ||
-    AUDIO_ITAG_QUERY.test(href)
+    parseQueryItag(href) !== null
   )
 }
 
 /** The audio itag encoded in `href`, or `null` when it is not an audio rendition. */
 export function audioItagFromUrl(href: string): number | null {
   if (href.includes('/sgovp/') || href.includes('/govp/')) return null
-  const match =
-    AUDIO_ITAG_PATH.exec(href) ?? AUDIO_ITAG_QUERY.exec(href)
-  if (!match) return null
-  const value = Number.parseInt(match[0].replace(/\D+/g, ''), 10)
-  return AUDIO_ITAGS.includes(value) ? value : null
+  const match = AUDIO_ITAG_PATH.exec(href)
+  if (match) {
+    const value = Number.parseInt(match[1], 10)
+    return AUDIO_ITAGS.includes(value) ? value : null
+  }
+  return parseQueryItag(href)
 }
 
 /** Playback rates offered by the player and the settings page. */

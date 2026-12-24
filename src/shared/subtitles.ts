@@ -112,22 +112,26 @@ export function subtitleCssVars(
   }
 }
 
-/** Defensive merge so persisted settings never produce a partial style. */
+const SAFE_CSS_COLOR_RE =
+  /^(?:#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgb|hsl)a?\(\s*[\d.%\s,/+-]{3,40}\)|[a-z]{3,20})$/i
+
+/** Defensive merge so persisted settings never produce a partial or unsafe style. */
 export function normalizeSubtitleStyle(value: unknown): SubtitleStyle {
-  const raw = (value ?? {}) as Partial<SubtitleStyle>
+  const raw = (value && typeof value === 'object' ? value : {}) as Partial<SubtitleStyle>
   const step = SUBTITLE_SIZE_PERCENT_STEP / 100
   const hasSize = typeof raw.size === 'number' && Number.isFinite(raw.size)
   const clamped = Math.min(
     SUBTITLE_SIZE_MAX,
-    Math.max(SUBTITLE_SIZE_MIN, raw.size ?? DEFAULT_SUBTITLE_STYLE.size)
+    Math.max(SUBTITLE_SIZE_MIN, hasSize ? (raw.size as number) : DEFAULT_SUBTITLE_STYLE.size)
   )
-  // Snap to the slider's own grid (whole 5% steps) so the control is never
-  // handed a size it cannot represent, and land on whole percents to keep
-  // float noise such as `0.6500000000000001` out of the settings file.
   const size = hasSize
     ? (Math.round(clamped / step) * SUBTITLE_SIZE_PERCENT_STEP) / 100
     : DEFAULT_SUBTITLE_STYLE.size
-  const color = typeof raw.color === 'string' && raw.color.trim() ? raw.color : DEFAULT_SUBTITLE_STYLE.color
+  const trimmedColor = typeof raw.color === 'string' ? raw.color.trim() : ''
+  const color =
+    trimmedColor && SAFE_CSS_COLOR_RE.test(trimmedColor)
+      ? trimmedColor
+      : DEFAULT_SUBTITLE_STYLE.color
   const background = SUBTITLE_BACKGROUNDS.some((option) => option.id === raw.background)
     ? (raw.background as SubtitleBackground)
     : DEFAULT_SUBTITLE_STYLE.background
