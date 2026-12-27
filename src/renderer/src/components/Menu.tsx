@@ -247,23 +247,6 @@ export function Menu({
     }
   }, [open, anchor, onClose, layerId])
 
-  if (!presence.mounted) return null
-
-  const onPanelKeyDown = (event: React.KeyboardEvent): void => {
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-    const items = Array.from(
-      panelRef.current?.querySelectorAll<HTMLElement>('[data-menu-item]:not([disabled])') ?? []
-    )
-    if (items.length === 0) return
-    event.preventDefault()
-    const current = items.indexOf(document.activeElement as HTMLElement)
-    const next =
-      event.key === 'ArrowDown'
-        ? (current + 1) % items.length
-        : (current - 1 + items.length) % items.length
-    items[next]?.focus()
-  }
-
   const resolvedTarget =
     (effectiveAnchor?.closest(':fullscreen') as HTMLElement | null) ??
     (effectiveAnchor?.closest('.player--fullscreen') as HTMLElement | null) ??
@@ -279,7 +262,22 @@ export function Menu({
     if (open && resolvedTarget) lastPortalTargetRef.current = resolvedTarget
   }, [open, resolvedTarget])
 
-  if (!portalTarget) return null
+  if (!presence.mounted || !portalTarget) return null
+
+  const onPanelKeyDown = (event: React.KeyboardEvent): void => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    const items = Array.from(
+      panelRef.current?.querySelectorAll<HTMLElement>('[data-menu-item]:not([disabled])') ?? []
+    )
+    if (items.length === 0) return
+    event.preventDefault()
+    const current = items.indexOf(document.activeElement as HTMLElement)
+    const next =
+      event.key === 'ArrowDown'
+        ? (current + 1) % items.length
+        : (current - 1 + items.length) % items.length
+    items[next]?.focus()
+  }
 
   return createPortal(
     <CheckableContext.Provider value={checkable}>
