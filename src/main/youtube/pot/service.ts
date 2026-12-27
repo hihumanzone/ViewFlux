@@ -93,6 +93,16 @@ export class PoTokenService {
     return res.token
   }
 
+  /**
+   * Retrieves both the PO token and its provenance so callers can avoid
+   * permanently stamping placeholder `coldstart` tokens onto MPD URLs.
+   */
+  async resolveTokenInfoForVideo(
+    videoId: string
+  ): Promise<{ token: string | null; source: CachedPoToken['source'] }> {
+    return this.resolveTokenForVideo(videoId, false)
+  }
+
   private async resolveTokenForVideo(
     videoId: string,
     skipCache: boolean
@@ -220,6 +230,35 @@ export class PoTokenService {
   }
 
   /**
+   * Retrieves a session-level PO token along with its provenance so
+   * `Innertube.create()` avoids seeding a fake `coldstart` token into the session.
+   */
+  async resolveSessionTokenInfo(): Promise<{
+    token: string | null
+    source: CachedPoToken['source']
+  }> {
+    if (this.mode === 'disabled') return { token: null, source: 'coldstart' }
+    if (this.mode === 'manual') {
+      return this.manualToken
+        ? { token: this.manualToken, source: 'manual' }
+        : { token: null, source: 'coldstart' }
+    }
+    if (this.mode === 'external') {
+      const extToken = await this.externalProvider.getPoToken('VIEWFLUX_SESSION')
+      if (extToken) return { token: extToken, source: 'external' }
+    }
+    if (this.mode === 'auto' && this.electronMinter.isHealthy) {
+      try {
+        const token = await this.electronMinter.mint('')
+        if (token) return { token, source: 'botguard' }
+      } catch {
+        // Fall through
+      }
+    }
+    return { token: null, source: 'coldstart' }
+  }
+
+  /**
    * Retrieves a session-level PO token for Innertube creation.
    */
   async getSessionToken(): Promise<string | null> {
@@ -294,6 +333,29 @@ export class PoTokenService {
         message: 'Repeated 403 invalidations detected — refreshing BotGuard integrity token in background',
         trigger: `>= ${MINTER_REFRESH_THRESHOLD} invalidations within ${MINTER_REFRESH_WINDOW_MS / 1000}s`
       })
+      void this.electronMinter.initialize(this.challengeFetcher, true).catch(() => {})
+    }
+  }
+
+  /**
+   * Called when GVS rejected a `pot=`-bearing request with 403/410 while the
+   * exact same URL without `pot=` returned 200/206. Clears the bad token and
+   * refreshes the BotGuard integrity VM in the background immediately.
+   */
+  reportPotRejected(videoId: string): void {
+    this.tokenCache.delete(videoId)
+    const now = Date.now()
+    const last = this.lastInvalidationByVideo.get(videoId) ?? 0
+    if (now - last < INVALIDATION_COOLDOWN_MS) return
+    this.lastInvalidationByVideo.set(videoId, now)
+    emitPlayerDebugLog({
+      level: 'warn',
+      subsystem: 'POTOKEN',
+      action: 'MINTER_INTEGRITY_REFRESH',
+      message: `PO token rejected on video=${videoId} (bare URL succeeded) — refreshing BotGuard integrity VM`,
+      trigger: 'HTTP 403/410 healed by stripping pot='
+    })
+    if (this.mode === 'auto' && this.challengeFetcher) {
       void this.electronMinter.initialize(this.challengeFetcher, true).catch(() => {})
     }
   }

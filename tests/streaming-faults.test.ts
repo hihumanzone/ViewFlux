@@ -698,3 +698,228 @@ test('MediaProxy cancels pending 429 retry backoff immediately when client abort
   assert.ok(elapsed < 1_000, `expected immediate abort during backoff, took ${elapsed}ms`)
   assert.equal(upstreamHits, 1)
 })
+
+test('urlFingerprint ignores cpn/pot/_t so healthy DASH URLs never trigger spurious TRANSPARENT_HEAL swaps', async (t) => {
+  const exp = Math.floor((Date.now() + 3600_000) / 1000)
+  const rawUrl = `https://rr1.googlevideo.com/videoplayback?itag=399&expire=${exp}&sig=SAME`
+  const dashUrl = `${rawUrl}&cpn=ABC123NONCE&pot=TOK1`
+
+  assert.equal(urlFingerprint(rawUrl), urlFingerprint(dashUrl))
+  assert.equal(
+    urlFingerprint(`${dashUrl}&_t=111`),
+    urlFingerprint(`${rawUrl}&cpn=OTHER999&pot=TOK2&_t=222`)
+  )
+
+  const registry = new StreamRegistry()
+  // Same precedence as ManifestService: raw first, toDash URL second.
+  registry.registerUrls('vid-cpn', [rawUrl, dashUrl], { clientUsed: 'VISIONOS' })
+  const resolved = registry.resolveFreshUrl('vid-cpn', dashUrl)
+  assert.equal(resolved.replaced, false)
+  assert.equal(resolved.url, dashUrl)
+
+  const receivedUrls: string[] = []
+  const upstream = await startFaultServer((req, res) => {
+    receivedUrls.push(req.url ?? '')
+    res.writeHead(206, {
+      'Content-Type': 'video/mp4',
+      'Content-Range': 'bytes 0-3/4',
+      'Content-Length': '4'
+    })
+    res.end('abcd')
+  })
+  t.after(() => upstream.close())
+
+  const localRaw = `${upstream.baseUrl}/videoplayback?itag=399&expire=${exp}&sig=SAME`
+  const localDash = `${localRaw}&cpn=KEEPME`
+  const localRegistry = new StreamRegistry()
+  localRegistry.registerUrls('vid-live', [localRaw, localDash], { clientUsed: 'VISIONOS' })
+
+  const events: string[] = []
+  const proxy = new MediaProxy({
+    getManifest: async () => null,
+    streamRegistry: localRegistry,
+    allowedTestHost: '127.0.0.1',
+    onDebugLog: (e) => events.push(e.action)
+  })
+  const baseUrl = await proxy.start()
+  t.after(() => proxy.stop())
+
+  const resp = await fetch(`${baseUrl}/media?v=vid-live&u=${encodeURIComponent(localDash)}`, {
+    headers: { Range: 'bytes=0-3' }
+  })
+  assert.equal(resp.status, 206)
+  assert.equal(resp.headers.get('x-viewflux-healed'), null)
+  assert.ok(!events.includes('TRANSPARENT_HEAL'), 'should not emit spurious TRANSPARENT_HEAL')
+  assert.ok(receivedUrls[0]?.includes('cpn=KEEPME'), `cpn must stay intact, got ${receivedUrls[0]}`)
+})
+
+test('MediaProxy avoids preferAlternateClient downgrade and marks both original and redirected URLs dead on 403', async (t) => {
+  const exp = Math.floor((Date.now() + 3600_000) / 1000)
+  let refreshOptsSeen: Record<string, unknown> | null = null
+  const upstream = await startFaultServer((_req, res, url) => {
+    if (url.pathname === '/orig') {
+      res.writeHead(302, { Location: `${upstream.baseUrl}/edge?itag=248&expire=${exp}&sig=DEADEDGE` })
+      res.end()
+      return
+    }
+    if (url.pathname === '/edge') {
+      res.writeHead(403)
+      res.end('forbidden')
+      return
+    }
+    if (url.pathname === '/fresh') {
+      res.writeHead(206, {
+        'Content-Type': 'video/mp4',
+        'Content-Range': 'bytes 0-3/4',
+        'Content-Length': '4'
+      })
+      res.end('WXYZ')
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => upstream.close())
+
+  const origUrl = `${upstream.baseUrl}/orig?itag=248&expire=${exp}&sig=DEADORIG`
+  const edgeUrl = `${upstream.baseUrl}/edge?itag=248&expire=${exp}&sig=DEADEDGE`
+  const freshUrl = `${upstream.baseUrl}/fresh?itag=248&expire=${exp + 3600}&sig=FRESH&cpn=NEW`
+  const registry = new StreamRegistry()
+  registry.registerUrls('vid-403', [origUrl], { clientUsed: 'VISIONOS' })
+
+  const proxy = new MediaProxy({
+    getManifest: async () => null,
+    streamRegistry: registry,
+    allowedTestHost: '127.0.0.1',
+    refreshStreamUrls: async (_id, opts) => {
+      refreshOptsSeen = (opts ?? {}) as Record<string, unknown>
+      registry.registerUrls('vid-403', [freshUrl], { clientUsed: 'VISIONOS' })
+      return { ok: true, clientUsed: 'VISIONOS', itags: ['248'] }
+    }
+  })
+  const baseUrl = await proxy.start()
+  t.after(() => proxy.stop())
+
+  const resp = await fetch(`${baseUrl}/media?v=vid-403&u=${encodeURIComponent(origUrl)}`, {
+    headers: { Range: 'bytes=0-3' }
+  })
+  assert.equal(resp.status, 206)
+  assert.equal(await resp.text(), 'WXYZ')
+  assert.equal(resp.headers.get('x-viewflux-healed'), 'url-refreshed')
+  assert.ok(refreshOptsSeen, 'refreshStreamUrls should have been called')
+  assert.equal(refreshOptsSeen!['preferAlternateClient'], undefined)
+  assert.equal(registry.isUrlDead('vid-403', origUrl), true, 'original MPD URL must be marked dead')
+  assert.equal(registry.isUrlDead('vid-403', edgeUrl), true, 'redirected edge URL must be marked dead')
+})
+
+test('MediaProxy skips coldstart PO tokens and attaches authentic botguard tokens once warmed', async (t) => {
+  const seenPots: (string | null)[] = []
+  const upstream = await startFaultServer((_req, res, url) => {
+    seenPots.push(url.searchParams.get('pot'))
+    res.writeHead(206, {
+      'Content-Type': 'video/mp4',
+      'Content-Range': 'bytes 0-1/2',
+      'Content-Length': '2'
+    })
+    res.end('ok')
+  })
+  t.after(() => upstream.close())
+
+  let source: 'coldstart' | 'botguard' = 'coldstart'
+  const proxy = new MediaProxy({
+    getManifest: async () => null,
+    allowedTestHost: '127.0.0.1',
+    getPoTokenInfo: async () => ({
+      token: source === 'coldstart' ? 'FAKE_COLD' : 'REAL_BG',
+      source
+    })
+  })
+  const baseUrl = await proxy.start()
+  t.after(() => proxy.stop())
+
+  const mediaUrl = `${upstream.baseUrl}/videoplayback?itag=248&cpn=NONCE`
+  await fetch(`${baseUrl}/media?v=vid-po&u=${encodeURIComponent(mediaUrl)}`, {
+    headers: { Range: 'bytes=0-1' }
+  })
+  source = 'botguard'
+  await fetch(`${baseUrl}/media?v=vid-po&u=${encodeURIComponent(mediaUrl)}`, {
+    headers: { Range: 'bytes=0-1' }
+  })
+  assert.deepEqual(seenPots, [null, 'REAL_BG'])
+})
+
+test('ManifestService and VideoService parse cleanly under Node strip-only TypeScript', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const { stripTypeScriptTypes } = await import('node:module')
+  for (const rel of ['src/main/youtube/manifest.ts', 'src/main/youtube/video.ts']) {
+    const source = await readFile(rel, 'utf8')
+    const stripped = stripTypeScriptTypes(source, { mode: 'strip', sourceUrl: rel })
+    assert.ok(stripped.length > 0, `${rel} should strip cleanly without parameter properties`)
+  }
+  const manifestSrc = await readFile('src/main/youtube/manifest.ts', 'utf8')
+  assert.match(manifestSrc, /const CLIENT_PRIORITY = \[CLIENT\] as const/)
+  assert.match(manifestSrc, /\[\.\.\.collectFormatUrls\(info\),\s*\.\.\.extractedUrls\]/)
+})
+
+test('StreamRegistry isolates distinct audio tracks sharing itag=140 via xtags', () => {
+  const exp = Math.floor((Date.now() + 3600_000) / 1000)
+  const normal = `https://rr1.googlevideo.com/videoplayback?itag=140&expire=${exp}&sig=NORM&lmt=1`
+  const drc = `https://rr1.googlevideo.com/videoplayback?itag=140&xtags=drc%3D1&expire=${exp}&sig=DRC&lmt=2`
+  const registry = new StreamRegistry()
+  registry.registerUrls('vid-multi', [normal, drc], { clientUsed: 'VISIONOS' })
+  assert.equal(registry.resolveFreshUrl('vid-multi', normal).replaced, false)
+  assert.equal(registry.resolveFreshUrl('vid-multi', drc).replaced, false)
+  assert.equal(registry.hasFormat('vid-multi', normal), true)
+  assert.equal(registry.hasFormat('vid-multi', drc), true)
+  assert.equal(registry.hasItag('vid-multi', '140'), true)
+})
+
+test('MediaProxy strips rejected pot= on 403, suppresses it for the video, and notifies onPoTokenRejected', async (t) => {
+  const exp = Math.floor((Date.now() + 3600_000) / 1000)
+  let rejectedVideo: string | null = null
+  const seenPots: (string | null)[] = []
+  const upstream = await startFaultServer((_req, res, url) => {
+    const pot = url.searchParams.get('pot')
+    seenPots.push(pot)
+    if (pot) {
+      res.writeHead(403)
+      res.end('bad pot')
+      return
+    }
+    res.writeHead(206, {
+      'Content-Type': 'video/mp4',
+      'Content-Range': 'bytes 0-1/2',
+      'Content-Length': '2'
+    })
+    res.end('ok')
+  })
+  t.after(() => upstream.close())
+
+  const registry = new StreamRegistry()
+  const proxy = new MediaProxy({
+    getManifest: async () => null,
+    streamRegistry: registry,
+    allowedTestHost: '127.0.0.1',
+    getPoTokenInfo: async () => ({ token: 'BAD_BG_TOKEN', source: 'botguard' }),
+    onPoTokenRejected: (vid) => { rejectedVideo = vid }
+  })
+  const baseUrl = await proxy.start()
+  t.after(() => proxy.stop())
+
+  const u = `${upstream.baseUrl}/videoplayback?itag=248&expire=${exp}&cpn=ABC`
+  const r1 = await fetch(`${baseUrl}/media?v=vid-badpot&u=${encodeURIComponent(u)}`, {
+    headers: { Range: 'bytes=0-1' }
+  })
+  assert.equal(r1.status, 206)
+  assert.equal(r1.headers.get('x-viewflux-healed'), 'pot-stripped')
+  assert.equal(rejectedVideo, 'vid-badpot')
+  assert.equal(registry.isPoTokenSuppressed('vid-badpot'), true)
+
+  // Second request must go straight through without pot= (zero extra 403 round-trip).
+  const r2 = await fetch(`${baseUrl}/media?v=vid-badpot&u=${encodeURIComponent(u)}`, {
+    headers: { Range: 'bytes=0-1' }
+  })
+  assert.equal(r2.status, 206)
+  assert.equal(r2.headers.get('x-viewflux-healed'), null)
+  assert.deepEqual(seenPots, ['BAD_BG_TOKEN', null, null])
+})

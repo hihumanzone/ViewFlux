@@ -793,6 +793,8 @@ export function createShakaRecoveryController(
 
   // Intercept non-2xx dead-URL failures (`409 manifest-changed`, `403`, `410`)
   // on the FIRST failed attempt instead of waiting through Shaka's 4× backoff.
+  // If we still have healthy buffered content ahead on a 403/410, heal silently
+  // in the background instead of tearing down Shaka or pausing playback.
   const onDownloadFailed = (event: Event): void => {
     if (isDisposed() || !isOnlineRef.current) return
     const errObj = (event as unknown as { error?: unknown }).error
@@ -802,6 +804,24 @@ export function createShakaRecoveryController(
       return
     }
     if (isRecoveringRef.current || recoveryActiveRef.current) return
+    const bufferedAhead = readBufferedAhead()
+    if (
+      classified.kind === 'auth_or_expired' &&
+      bufferedAhead > 3 &&
+      !progressiveActiveRef.current &&
+      recoveryBudgetRef.current.canBackgroundRetry()
+    ) {
+      appendPlayerDebugLog({
+        level: 'WARN',
+        subsystem: 'RECOVERY',
+        action: 'FAST_BACKGROUND_HEAL',
+        message: `Intercepted ${classified.kind} (HTTP ${classified.httpStatus ?? '?'}) with ${bufferedAhead.toFixed(1)}s buffered — healing silently in background`,
+        trigger: 'shaka.Player "downloadfailed" event',
+        nextStep: 'Preserving buffer and refreshing stream URLs quietly'
+      })
+      void backgroundHeal(`${classified.kind} (HTTP ${classified.httpStatus ?? '?'})`)
+      return
+    }
     appendPlayerDebugLog({
       level: 'WARN',
       subsystem: 'RECOVERY',

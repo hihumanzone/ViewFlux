@@ -39,7 +39,9 @@ const proxy = new MediaProxy({
   refreshStreamUrls: (videoId, opts) => youtube.refreshStreamUrls(videoId, opts),
   streamRegistry,
   getPoToken: (videoId) => poTokenService.getTokenForVideo(videoId),
+  getPoTokenInfo: (videoId) => poTokenService.resolveTokenInfoForVideo(videoId),
   invalidatePoToken: (videoId) => poTokenService.invalidateToken(videoId),
+  onPoTokenRejected: (videoId) => poTokenService.reportPotRejected(videoId),
   getVisitorData: () => poTokenService.getVisitorData(),
   getCookies: async () => {
     if (!session.defaultSession) return null

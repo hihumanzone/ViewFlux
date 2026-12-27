@@ -14,6 +14,7 @@ export const CIRCUIT_WINDOW_MS = 60_000
 export const MAX_REFRESHES_PER_WINDOW = 3
 const MAX_REGISTRY_VIDEOS = 40
 const MAX_DEAD_URLS_PER_VIDEO = 40
+const PO_SUPPRESS_TTL_MS = 15 * 60 * 1000
 
 export interface RefreshStreamOptions {
   /** Force re-extraction even when cached URLs have not expired yet. */
@@ -50,6 +51,7 @@ interface VideoStreamRecord {
   lastClientUsed: string | null
   urlsByItag: Map<string, RegisteredUrlEntry>
   deadFingerprints: Set<string>
+  poSuppressedUntil: number
   lastRefreshAt: number
   lastPoRefreshAt: number
   refreshTimestamps: number[]
@@ -97,14 +99,33 @@ export function extractItag(rawUrl: string): string | null {
 }
 
 /**
+ * Computes a collision-free format identity combining `itag` and `xtags`
+ * (e.g. `drc=1`, `acont=dubbed`, `lang=en`) so distinct audio tracks sharing
+ * `itag=140` never overwrite each other inside `StreamRegistry`.
+ */
+export function extractFormatKey(rawUrl: string): string | null {
+  const itag = extractItag(rawUrl)
+  if (!itag) return null
+  try {
+    const parsed = new URL(rawUrl)
+    const xtags = parsed.searchParams.get('xtags')?.trim()
+    return xtags ? `${itag}|${xtags}` : itag
+  } catch {
+    return itag
+  }
+}
+
+/**
  * Computes a stable identity for a signed stream URL that ignores mutable PO
- * tokens (`pot`) and cache-busters (`_t`). Two requests with different `&pot=`
- * tokens pointing to the same expired signed grant share the same fingerprint.
+ * tokens (`pot`), playback nonces (`cpn`), and cache-busters (`_t`). Two
+ * requests pointing to the same signed grant with different nonces or PO tokens
+ * share the same fingerprint so healthy requests never trigger bogus swaps.
  */
 export function urlFingerprint(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl)
     parsed.searchParams.delete('pot')
+    parsed.searchParams.delete('cpn')
     parsed.searchParams.delete('_t')
     parsed.searchParams.sort()
     return parsed.toString()
@@ -151,6 +172,7 @@ export class StreamRegistry {
       lastClientUsed: null,
       urlsByItag: new Map(),
       deadFingerprints: new Set(),
+      poSuppressedUntil: 0,
       lastRefreshAt: 0,
       lastPoRefreshAt: 0,
       refreshTimestamps: [],
@@ -202,7 +224,8 @@ export class StreamRegistry {
     for (const rawUrl of urls) {
       if (!rawUrl || isPerSegmentUrl(rawUrl)) continue
       const itag = extractItag(rawUrl)
-      if (!itag) continue
+      const formatKey = extractFormatKey(rawUrl)
+      if (!itag || !formatKey) continue
       const expireAt = parseExpireMs(rawUrl)
       // Do not replace a live entry with an already-expired URL.
       if (expireAt !== null && expireAt <= now) continue
@@ -213,7 +236,7 @@ export class StreamRegistry {
         generation: rec.generation,
         registeredAt: now
       }
-      rec.urlsByItag.set(itag, entry)
+      rec.urlsByItag.set(formatKey, entry)
       rec.deadFingerprints.delete(urlFingerprint(rawUrl))
       registeredItags.push(itag)
     }
@@ -230,11 +253,12 @@ export class StreamRegistry {
     now: number = Date.now()
   ): ResolveFreshUrlResult {
     const itag = extractItag(originalUrl)
+    const formatKey = extractFormatKey(originalUrl)
     const originalExpire = parseExpireMs(originalUrl)
     const rec = videoId ? this.records.get(videoId) : undefined
 
-    if (rec && itag && !isPerSegmentUrl(originalUrl)) {
-      const candidate = rec.urlsByItag.get(itag)
+    if (rec && formatKey && !isPerSegmentUrl(originalUrl)) {
+      const candidate = rec.urlsByItag.get(formatKey)
       const originalDead = rec.deadFingerprints.has(urlFingerprint(originalUrl))
       if (candidate) {
         const candidateDead = rec.deadFingerprints.has(urlFingerprint(candidate.url))
@@ -288,7 +312,32 @@ export class StreamRegistry {
 
   hasItag(videoId: string, itag: string): boolean {
     const rec = this.records.get(videoId)
-    return Boolean(rec?.urlsByItag.has(itag))
+    if (!rec) return false
+    if (rec.urlsByItag.has(itag)) return true
+    const prefix = `${itag}|`
+    for (const key of rec.urlsByItag.keys()) {
+      if (key.startsWith(prefix)) return true
+    }
+    return false
+  }
+
+  hasFormat(videoId: string, rawUrl: string): boolean {
+    const rec = this.records.get(videoId)
+    if (!rec) return false
+    const formatKey = extractFormatKey(rawUrl)
+    return Boolean(formatKey && rec.urlsByItag.has(formatKey))
+  }
+
+  /** Temporarily stops attaching `pot=` for a video after GVS rejects a PO token while accepting the bare URL. */
+  suppressPoToken(videoId: string, ttlMs: number = PO_SUPPRESS_TTL_MS, now: number = Date.now()): void {
+    if (!videoId) return
+    const rec = this.getOrCreate(videoId)
+    rec.poSuppressedUntil = now + ttlMs
+  }
+
+  isPoTokenSuppressed(videoId: string, now: number = Date.now()): boolean {
+    const rec = this.records.get(videoId)
+    return Boolean(rec && rec.poSuppressedUntil > now)
   }
 
   getMeta(videoId: string): {

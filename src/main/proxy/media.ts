@@ -148,17 +148,33 @@ export async function handleMedia(
     }
   }
 
+  const getAuthenticPoToken = async (videoId: string): Promise<string | null> => {
+    if (options.getPoTokenInfo) {
+      const info = await options.getPoTokenInfo(videoId)
+      return info.source !== 'coldstart' ? info.token : null
+    }
+    return options.getPoToken ? options.getPoToken(videoId) : null
+  }
+
   const attachPoTokenIfNeeded = async (u: URL, forceFetch = false): Promise<URL> => {
     if (
       !canonicalVideoId ||
-      !options.getPoToken ||
+      (!options.getPoTokenInfo && !options.getPoToken) ||
       (!isGoogleVideoHost(u) && !allowedTestHost)
     ) {
       return u
     }
+    if (registry.isPoTokenSuppressed(canonicalVideoId)) {
+      if (u.searchParams.has('pot')) {
+        const stripped = new URL(u.toString())
+        stripped.searchParams.delete('pot')
+        return stripped
+      }
+      return u
+    }
     if (!forceFetch && u.searchParams.has('pot')) return u
     try {
-      const token = await options.getPoToken(canonicalVideoId)
+      const token = await getAuthenticPoToken(canonicalVideoId)
       if (token) {
         const nextUrl = new URL(u.toString())
         nextUrl.searchParams.set('pot', token)
@@ -171,10 +187,13 @@ export async function handleMedia(
   }
 
   currentTarget = await attachPoTokenIfNeeded(currentTarget)
+  const initialTargetStr = currentTarget.toString()
 
   let upstream: Response | null = null
   let lastStatus = 0
   let poRefreshTried = false
+  let noPotTried = false
+  let healedViaNoPot = false
   let urlRefreshTried = false
   let transientAttempts = 0
   let rateLimitAttempts = 0
@@ -245,6 +264,18 @@ export async function handleMedia(
 
       const statusClass = classifyUpstreamStatus(resp.status)
       if (statusClass === 'ok') {
+        if (healedViaNoPot && canonicalVideoId) {
+          registry.suppressPoToken(canonicalVideoId)
+          options.onPoTokenRejected?.(canonicalVideoId)
+          debugLog({
+            level: 'warn',
+            subsystem: 'PROXY',
+            action: 'POT_REJECTED_STRIPPED',
+            message: `HTTP 403/410 resolved by stripping pot= for video=${canonicalVideoId} (itag=${itag}); suppressing rejected PO token for this video`,
+            trigger: 'PO token rejected while bare URL returned HTTP ' + resp.status,
+            nextStep: 'Continuing playback cleanly without pot= and refreshing BotGuard VM in background'
+          })
+        }
         upstream = resp
         break
       }
@@ -253,7 +284,8 @@ export async function handleMedia(
         const canTryPo =
           !poRefreshTried &&
           Boolean(canonicalVideoId) &&
-          Boolean(options.getPoToken) &&
+          !registry.isPoTokenSuppressed(canonicalVideoId) &&
+          Boolean(options.getPoTokenInfo || options.getPoToken) &&
           (isGoogleVideoHost(currentTarget) || Boolean(allowedTestHost))
 
         if (canTryPo) {
@@ -261,7 +293,7 @@ export async function handleMedia(
           const claimed = registry.tryClaimPoRefresh(canonicalVideoId)
           const prevPot = currentTarget.searchParams.get('pot')
           if (claimed) options.invalidatePoToken?.(canonicalVideoId)
-          const freshToken = await options.getPoToken!(canonicalVideoId).catch(() => null)
+          const freshToken = await getAuthenticPoToken(canonicalVideoId).catch(() => null)
           if (freshToken && freshToken !== prevPot) {
             const nextUrl = new URL(currentTarget.toString())
             nextUrl.searchParams.set('pot', freshToken)
@@ -271,7 +303,7 @@ export async function handleMedia(
               level: 'warn',
               subsystem: 'PROXY',
               action: 'UPSTREAM_403_PO_RECOVERY',
-              message: `HTTP ${resp.status} for itag=${itag} (video=${canonicalVideoId}). Retrying Range with refreshed PO token.`,
+              message: `HTTP ${resp.status} for itag=${itag} (video=${canonicalVideoId}, client=${registry.getMeta(canonicalVideoId)?.lastClientUsed ?? 'unknown'}). Retrying Range with refreshed PO token.`,
               trigger: `Upstream HTTP ${resp.status}`,
               nextStep: 'Retrying exact Range request with fresh PO token'
             })
@@ -280,16 +312,40 @@ export async function handleMedia(
           }
         }
 
+        if (!noPotTried && currentTarget.searchParams.has('pot')) {
+          noPotTried = true
+          healedViaNoPot = true
+          const nextUrl = new URL(currentTarget.toString())
+          nextUrl.searchParams.delete('pot')
+          currentTarget = nextUrl
+          healedReason = 'pot-stripped'
+          debugLog({
+            level: 'warn',
+            subsystem: 'PROXY',
+            action: 'UPSTREAM_403_NO_POT_RETRY',
+            message: `HTTP ${resp.status} persisted with pot= for itag=${itag} (video=${canonicalVideoId}). Retrying once without pot=.`,
+            trigger: `Upstream HTTP ${resp.status} with PO token attached`,
+            nextStep: 'Testing bare URL before refreshing signed stream manifest'
+          })
+          await resp.body?.cancel().catch(() => undefined)
+          continue
+        }
+        healedViaNoPot = false
+
         if (!urlRefreshTried && canonicalVideoId && options.refreshStreamUrls) {
           urlRefreshTried = true
+          // Mark BOTH the original MPD URL and any redirected edge URL dead so
+          // subsequent segment requests immediately switch to the fresh URL.
+          registry.markUrlDead(canonicalVideoId, initialTargetStr)
           registry.markUrlDead(canonicalVideoId, currentTarget.toString())
+          const clientUsed = registry.getMeta(canonicalVideoId)?.lastClientUsed ?? 'unknown'
           debugLog({
             level: 'warn',
             subsystem: 'PROXY',
             action: 'UPSTREAM_403_URL_RECOVERY',
-            message: `HTTP ${resp.status} persisted for itag=${itag} (video=${canonicalVideoId}). Refreshing signed stream URLs in background.`,
+            message: `HTTP ${resp.status} persisted for itag=${itag} (video=${canonicalVideoId}, client=${clientUsed}). Refreshing signed stream URLs in background.`,
             trigger: `Upstream HTTP ${resp.status} (signed URL likely expired)`,
-            nextStep: 'Running coalesced refreshStreamUrls and swapping to fresh URL for same itag'
+            nextStep: 'Running coalesced refreshStreamUrls (keeping primary client) and swapping to fresh URL for same itag'
           })
           const refreshRes = await registry.refreshCoalesced(
             canonicalVideoId,
@@ -297,11 +353,10 @@ export async function handleMedia(
             {
               force: true,
               bypassCooldown: true,
-              preferAlternateClient: true,
               reason: `upstream-${resp.status}`
             }
           )
-          const fresh = registry.resolveFreshUrl(canonicalVideoId, currentTarget.toString())
+          const fresh = registry.resolveFreshUrl(canonicalVideoId, initialTargetStr)
           if (fresh.replaced) {
             try {
               currentTarget = await attachPoTokenIfNeeded(new URL(fresh.url))
@@ -312,7 +367,7 @@ export async function handleMedia(
               /* fall through */
             }
           }
-          if (refreshRes.ok && itag !== 'unknown' && !registry.hasItag(canonicalVideoId, itag)) {
+          if (refreshRes.ok && itag !== 'unknown' && !registry.hasFormat(canonicalVideoId, initialTargetStr)) {
             manifestChanged = true
             await resp.body?.cancel().catch(() => undefined)
             break
@@ -335,6 +390,7 @@ export async function handleMedia(
       if (statusClass === 'not_found' && !clientClosed) {
         if (!urlRefreshTried && canonicalVideoId && options.refreshStreamUrls) {
           urlRefreshTried = true
+          registry.markUrlDead(canonicalVideoId, initialTargetStr)
           registry.markUrlDead(canonicalVideoId, currentTarget.toString())
           const refreshRes = await registry.refreshCoalesced(
             canonicalVideoId,
@@ -342,11 +398,10 @@ export async function handleMedia(
             {
               force: true,
               bypassCooldown: true,
-              preferAlternateClient: true,
               reason: 'upstream-404'
             }
           )
-          const fresh = registry.resolveFreshUrl(canonicalVideoId, currentTarget.toString())
+          const fresh = registry.resolveFreshUrl(canonicalVideoId, initialTargetStr)
           if (fresh.replaced) {
             try {
               currentTarget = await attachPoTokenIfNeeded(new URL(fresh.url))
@@ -357,7 +412,7 @@ export async function handleMedia(
               /* fall through */
             }
           }
-          if (refreshRes.ok && itag !== 'unknown' && !registry.hasItag(canonicalVideoId, itag)) {
+          if (refreshRes.ok && itag !== 'unknown' && !registry.hasFormat(canonicalVideoId, initialTargetStr)) {
             manifestChanged = true
             await resp.body?.cancel().catch(() => undefined)
             break
@@ -465,17 +520,21 @@ export async function handleMedia(
   }
 
   const isErr = upstream.status >= 400
+  const clientUsed = canonicalVideoId
+    ? (registry.getMeta(canonicalVideoId)?.lastClientUsed ?? 'unknown')
+    : 'unknown'
   debugLog({
     level: isErr ? 'warn' : 'debug',
     subsystem: 'PROXY',
     action: isErr ? 'UPSTREAM_HTTP_ERROR' : 'UPSTREAM_RESPONSE',
-    message: `Upstream responded with HTTP ${upstream.status} for itag=${itag}`,
+    message: `Upstream responded with HTTP ${upstream.status} for itag=${itag} (client=${clientUsed})`,
     trigger: 'fetch to media upstream',
     nextStep: isErr ? 'Returning upstream status to player' : 'Streaming response body to player',
     rawError: isErr ? `HTTP ${upstream.status} ${upstream.statusText}` : undefined,
     data: {
       status: upstream.status,
       itag,
+      clientUsed,
       contentLength: upstream.headers.get('content-length'),
       contentRange: upstream.headers.get('content-range')
     }

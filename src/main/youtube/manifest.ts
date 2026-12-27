@@ -5,7 +5,7 @@ import {
   type RefreshStreamOptions,
   type RefreshStreamResult
 } from '../streamRegistry'
-import { CLIENT, getClient } from './client'
+import { CLIENT, getClient, resetClient } from './client'
 import { pruneMap } from './tokens'
 import { poTokenService } from './pot'
 import { emitPlayerDebugLog } from '../debugLogger'
@@ -14,8 +14,14 @@ import type { VideoService } from './video'
 
 const MANIFEST_TTL_MS = 3 * 60 * 1000
 const LIVE_TTL_MS = 10 * 1000
-const CLIENT_PRIORITY = [CLIENT, 'ANDROID_VR'] as const
-const LIVE_CLIENT_PRIORITY = [CLIENT, 'ANDROID_VR', 'ANDROID'] as const
+const SESSION_RESET_COOLDOWN_MS = 30_000
+// Keep VISIONOS primary for all VOD refreshes: live probes show ANDROID_VR,
+// TV_SIMPLY, and IOS deterministically return HTTP 403 mid-video (~10 MB / ≤60s).
+// ANDROID_VR is reserved solely as a last-resort fallback when VISIONOS cannot
+// produce a playable manifest at all.
+const CLIENT_PRIORITY = [CLIENT] as const
+const FALLBACK_CLIENTS = ['ANDROID_VR'] as const
+const LIVE_CLIENT_PRIORITY = [CLIENT, 'ANDROID'] as const
 
 function decodeXmlEntities(value: string): string {
   return value
@@ -64,16 +70,22 @@ function collectFormatUrls(info: unknown): string[] {
 }
 
 export class ManifestService {
+  private readonly videoService: VideoService
+  private readonly streamRegistry: StreamRegistry
   private readonly manifestCache = new Map<string, CachedManifest>()
   private readonly inFlight = new Map<string, { generation: number; promise: Promise<RefreshStreamResult & { xml: string | null }> }>()
   private readonly generations = new Map<string, number>()
   private readonly lastClientByVideo = new Map<string, string>()
+  private lastSessionResetAt = 0
   private proxyBase = ''
 
   constructor(
-    private readonly videoService: VideoService,
-    private readonly streamRegistry: StreamRegistry = new StreamRegistry()
-  ) {}
+    videoService: VideoService,
+    streamRegistry: StreamRegistry = new StreamRegistry()
+  ) {
+    this.videoService = videoService
+    this.streamRegistry = streamRegistry
+  }
 
   setProxyBase(base: string): void {
     this.proxyBase = base
@@ -145,12 +157,11 @@ export class ManifestService {
     }
   }
 
-  private buildClientOrder(videoId: string, isLive: boolean, preferAlternateClient?: boolean): string[] {
-    const base = isLive ? [...LIVE_CLIENT_PRIORITY] : [...CLIENT_PRIORITY]
-    if (!preferAlternateClient) return base
-    const last = this.lastClientByVideo.get(videoId)
-    if (!last || !base.includes(last as (typeof base)[number])) return base
-    return [...base.filter((c) => c !== last), last]
+  private buildClientOrder(_videoId: string, isLive: boolean, _preferAlternateClient?: boolean): string[] {
+    // Do not rotate a healthy primary VISIONOS stream onto ANDROID_VR on
+    // refresh — only fall back to FALLBACK_CLIENTS when VISIONOS itself fails
+    // to yield a playable manifest.
+    return isLive ? [...LIVE_CLIENT_PRIORITY] : [...CLIENT_PRIORITY]
   }
 
   private commitManifest(videoId: string, generation: number, xml: string, ttl: number, clientUsed: string): void {
@@ -175,20 +186,48 @@ export class ManifestService {
     if (force) {
       this.videoService.clearInfoCache(videoId)
       this.manifestCache.delete(videoId)
+      const isAuthFailure = opts.reason === 'upstream-403' || opts.reason === 'upstream-410'
+      const recentRefreshes = this.streamRegistry.getMeta(videoId)?.recentRefreshes ?? 0
+      const now = Date.now()
+      if (
+        isAuthFailure &&
+        recentRefreshes >= 2 &&
+        now - this.lastSessionResetAt >= SESSION_RESET_COOLDOWN_MS
+      ) {
+        this.lastSessionResetAt = now
+        emitPlayerDebugLog({
+          level: 'warn',
+          subsystem: 'MANIFEST',
+          action: 'SESSION_RESET_403',
+          message: `Repeated ${opts.reason} on video=${videoId} — rotating Innertube session to obtain fresh visitorData/grant`,
+          trigger: opts.reason,
+          data: { videoId, recentRefreshes }
+        })
+        await resetClient()
+      }
     }
 
     const yt = await getClient()
-    const poToken = (await poTokenService.getTokenForVideo(videoId)) ?? undefined
-    const clientsToTry = this.buildClientOrder(videoId, false, opts.preferAlternateClient)
+    const poTokenInfo = await poTokenService.resolveTokenInfoForVideo(videoId)
+    const poSuppressed = this.streamRegistry.isPoTokenSuppressed(videoId)
+    // Only stamp authentic PO tokens onto MPD URLs so placeholder cold-start
+    // tokens don't stick after the BotGuard minter finishes warming up, and
+    // skip tokens when GVS already rejected `pot=` on this video.
+    const poToken =
+      !poSuppressed && poTokenInfo.source !== 'coldstart'
+        ? (poTokenInfo.token ?? undefined)
+        : undefined
+    const primaryClients = this.buildClientOrder(videoId, false, opts.preferAlternateClient)
+    const clientsToTry = [...primaryClients, ...FALLBACK_CLIENTS]
 
     emitPlayerDebugLog({
       level: 'info',
       subsystem: 'MANIFEST',
       action: 'MANIFEST_RESOLVE_START',
-      message: `Resolving manifest for video=${videoId} (force=${force}, reason=${opts.reason ?? 'load'}, hasPoToken=${Boolean(poToken)})`,
+      message: `Resolving manifest for video=${videoId} (force=${force}, reason=${opts.reason ?? 'load'}, hasPoToken=${Boolean(poToken)}, poSource=${poTokenInfo.source})`,
       trigger: force ? 'Stream recovery / URL refresh request' : 'Initial video load',
       nextStep: `Attempting Innertube client priority: [${clientsToTry.join(', ')}]`,
-      data: { videoId, force, clients: clientsToTry, hasPoToken: Boolean(poToken), preferAlternateClient: Boolean(opts.preferAlternateClient) }
+      data: { videoId, force, clients: clientsToTry, hasPoToken: Boolean(poToken), poSource: poTokenInfo.source }
     })
 
     let lastError: string | undefined
@@ -196,6 +235,17 @@ export class ManifestService {
     let sawLive = false
 
     for (const client of clientsToTry) {
+      const isFallbackClient = !primaryClients.includes(client)
+      if (isFallbackClient) {
+        emitPlayerDebugLog({
+          level: 'warn',
+          subsystem: 'MANIFEST',
+          action: 'CLIENT_LAST_RESORT_FALLBACK',
+          message: `Primary client did not yield a playable manifest; trying last-resort fallback client=${client}`,
+          trigger: lastError ?? 'primary client unavailable',
+          data: { videoId, client }
+        })
+      }
       triedClients.add(client)
       try {
         const cachedInfo = !force && client === CLIENT ? this.videoService.getCachedBasicInfo(videoId) : null
@@ -299,7 +349,9 @@ export class ManifestService {
           })
 
         if (xml) {
-          const allUrls = [...extractedUrls, ...collectFormatUrls(info)]
+          // Put raw format URLs FIRST so `extractedUrls` (from `info.toDash()`,
+          // which carry `cpn` and authentic `pot`) win per-itag inside StreamRegistry.
+          const allUrls = [...collectFormatUrls(info), ...extractedUrls]
           const registeredItags =
             (this.generations.get(videoId) ?? 0) === generation
               ? this.streamRegistry.registerUrls(videoId, allUrls, { clientUsed: client })

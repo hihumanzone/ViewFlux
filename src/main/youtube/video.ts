@@ -18,12 +18,15 @@ const INFO_TTL_MS = 10 * 60 * 1000
 const DEGRADED_INFO_TTL_MS = 30 * 1000
 
 export class VideoService {
+  private readonly streamRegistry: StreamRegistry
   private readonly infoCache = new Map<string, CachedInfo & { ttl: number }>()
   private readonly inFlightInfo = new Map<string, Promise<Awaited<ReturnType<Innertube['getInfo']>>>>()
   private readonly inFlightProgressive = new Map<string, Promise<string | null>>()
   private proxyBase = ''
 
-  constructor(private readonly streamRegistry: StreamRegistry = new StreamRegistry()) {}
+  constructor(streamRegistry: StreamRegistry = new StreamRegistry()) {
+    this.streamRegistry = streamRegistry
+  }
 
   setProxyBase(base: string): void {
     this.proxyBase = base
@@ -41,7 +44,9 @@ export class VideoService {
 
     const promise = (async () => {
       const yt = await getClient()
-      const poToken = (await poTokenService.getTokenForVideo(videoId)) ?? undefined
+      const poTokenInfo = await poTokenService.resolveTokenInfoForVideo(videoId)
+      const poToken =
+        poTokenInfo.source !== 'coldstart' ? (poTokenInfo.token ?? undefined) : undefined
       let info: Awaited<ReturnType<Innertube['getInfo']>>
       let degraded = false
       try {
@@ -211,7 +216,9 @@ export class VideoService {
 
     const task = (async () => {
       try {
-        const poToken = (await poTokenService.getTokenForVideo(videoId)) ?? undefined
+        const poTokenInfo = await poTokenService.resolveTokenInfoForVideo(videoId)
+        const poToken =
+          poTokenInfo.source !== 'coldstart' ? (poTokenInfo.token ?? undefined) : undefined
         const info =
           this.getCachedBasicInfo(videoId) ??
           (await (await getClient()).getBasicInfo(videoId, { client: CLIENT, po_token: poToken }))

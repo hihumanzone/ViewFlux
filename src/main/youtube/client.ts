@@ -66,7 +66,11 @@ export async function getClient(): Promise<Innertube> {
         })
       }) as typeof Platform.shim.eval
 
-      const sessionToken = (await poTokenService.getSessionToken()) ?? undefined
+      // Never seed Innertube's session integrity dimensions with a fake
+      // cold-start placeholder token — only pass an authentic PO token.
+      const sessionTokenInfo = await poTokenService.resolveSessionTokenInfo()
+      const sessionToken =
+        sessionTokenInfo.source !== 'coldstart' ? (sessionTokenInfo.token ?? undefined) : undefined
       const visitorData = poTokenService.getVisitorData() ?? undefined
 
       const yt = await Innertube.create({

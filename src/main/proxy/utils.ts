@@ -24,7 +24,11 @@ export interface MediaProxyOptions {
   refreshStreamUrls?: (videoId: string, opts?: RefreshStreamOptions) => Promise<RefreshStreamResult>
   streamRegistry?: StreamRegistry
   getPoToken?: (videoId: string) => Promise<string | null>
+  /** Optional provenance-aware PO token lookup so placeholder `coldstart` tokens aren't stuck on media URLs. */
+  getPoTokenInfo?: (videoId: string) => Promise<{ token: string | null; source: string }>
   invalidatePoToken?: (videoId: string) => void
+  /** Invoked when a `pot=` request returned 403/410 but stripping `pot=` succeeded with 200/206. */
+  onPoTokenRejected?: (videoId: string) => void
   getVisitorData?: () => string | null
   getCookies?: () => Promise<string | null>
   onDebugLog?: (entry: ProxyDebugLogEntry) => void
