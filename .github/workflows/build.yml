@@ -8,7 +8,7 @@ on:
         required: false
         type: string
       artifacts_run_id:
-        description: 'Optional workflow run ID with viewflux-{win,linux,mac} artifacts'
+        description: 'Optional workflow run ID with viewflux-win and viewflux-linux artifacts'
         required: false
         type: string
   push:
@@ -31,44 +31,49 @@ jobs:
     outputs:
       should_build: ${{ steps.gate.outputs.should_build }}
       should_release: ${{ steps.gate.outputs.should_release }}
+      tag_name: ${{ steps.gate.outputs.tag_name }}
     steps:
       - id: gate
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           ARTIFACTS_RUN_ID: ${{ inputs.artifacts_run_id }}
         run: |
+          set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && { [ -n "$RELEASE_TAG" ] || [ -n "$ARTIFACTS_RUN_ID" ]; }; then
             if [ -z "$RELEASE_TAG" ] || [ -z "$ARTIFACTS_RUN_ID" ]; then
               echo "::error::Both release_tag and artifacts_run_id must be provided together."
               exit 1
             fi
-            if ! echo "$RELEASE_TAG" | grep -Eq '^v'; then
-              echo "::error::release_tag must start with 'v' (got: $RELEASE_TAG)."
+            if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9A-Za-z._-]+$'; then
+              echo "::error::release_tag must match ^v[0-9A-Za-z._-]+$ (got: $RELEASE_TAG)."
               exit 1
             fi
-            if ! echo "$ARTIFACTS_RUN_ID" | grep -Eq '^[0-9]+$'; then
+            if ! printf '%s' "$ARTIFACTS_RUN_ID" | grep -Eq '^[0-9]+$'; then
               echo "::error::artifacts_run_id must be numeric (got: $ARTIFACTS_RUN_ID)."
               exit 1
             fi
             echo "Publishing existing tag $RELEASE_TAG from run $ARTIFACTS_RUN_ID (skipping rebuild)."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
             echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag_name=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           if [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag_name=$REF_NAME" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # Avoid launching a duplicate 3-OS matrix (and competing for scarce macOS
-          # arm64 runners) when `git push origin main --tags` triggers both main and v*.
+          # Avoid launching a duplicate build when `git push origin main --tags`
+          # triggers both main and v* for the exact same commit.
           if [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
             auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
             tags="$(git -c "http.https://github.com/.extraheader=${auth_header}" ls-remote --tags "https://github.com/${REPO}.git" 'refs/tags/v*' || true)"
@@ -76,29 +81,20 @@ jobs:
               echo "Skipping branch push; a v* tag already targets ${SHA}."
               echo "should_build=false" >> "$GITHUB_OUTPUT"
               echo "should_release=false" >> "$GITHUB_OUTPUT"
+              echo "tag_name=" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           fi
 
           echo "should_build=true" >> "$GITHUB_OUTPUT"
           echo "should_release=false" >> "$GITHUB_OUTPUT"
+          echo "tag_name=" >> "$GITHUB_OUTPUT"
 
-  build:
-    name: Build (${{ matrix.os }})
+  verify:
+    name: Typecheck & Test
     needs: check
     if: needs.check.outputs.should_build == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            platform: win
-          - os: ubuntu-latest
-            platform: linux
-          - os: macos-latest
-            platform: mac
-
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -118,52 +114,110 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Build and Package (${{ matrix.platform }})
-        run: npm run dist:${{ matrix.platform }}
+  build-win:
+    name: Build (windows-latest)
+    needs: [check, verify]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-      - name: Upload Artifacts
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build and Package (win)
+        run: npm run dist:win
+
+      - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: viewflux-${{ matrix.platform }}
+          name: viewflux-win
+          path: release/*.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  build-linux:
+    name: Build (ubuntu-latest)
+    needs: [check, verify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build and Package (linux)
+        run: npm run dist:linux
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: viewflux-linux
           path: |
-            release/*.exe
             release/*.AppImage
             release/*.deb
-            release/*.dmg
-            release/*.zip
-          if-no-files-found: warn
+          if-no-files-found: error
+          compression-level: 0
 
+  # macOS builds run independently in `.github/workflows/build-mac.yml` and attach
+  # `.dmg`/`.zip` assets to this release so macOS runner queue outages never block
+  # Windows/Linux releases. Both workflows serialize on `publish-release-<tag>`.
   release:
-    name: Publish Release
-    needs: [check, build]
+    name: Publish Release (Win/Linux)
+    needs: [check, verify, build-win, build-linux]
     if: |
       always() &&
       needs.check.result == 'success' &&
       needs.check.outputs.should_release == 'true' &&
-      (needs.build.result == 'success' || needs.build.result == 'skipped')
+      (
+        (needs.verify.result == 'success' && needs.build-win.result == 'success' && needs.build-linux.result == 'success') ||
+        (needs.check.outputs.should_build == 'false' && needs.build-win.result == 'skipped' && needs.build-linux.result == 'skipped')
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: read
+    concurrency:
+      group: publish-release-${{ needs.check.outputs.tag_name }}
+      cancel-in-progress: false
     steps:
-      - name: Download all build artifacts
+      - name: Download Windows artifact
         uses: actions/download-artifact@v8
         with:
+          name: viewflux-win
           path: dist-artifacts
-          merge-multiple: true
           run-id: ${{ inputs.artifacts_run_id || github.run_id }}
           github-token: ${{ github.token }}
 
-      - name: Create GitHub Release
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: viewflux-linux
+          path: dist-artifacts
+          run-id: ${{ inputs.artifacts_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          tag_name: ${{ needs.check.outputs.tag_name }}
           files: |
             dist-artifacts/*.exe
             dist-artifacts/*.AppImage
             dist-artifacts/*.deb
-            dist-artifacts/*.dmg
-            dist-artifacts/*.zip
           fail_on_unmatched_files: true
           generate_release_notes: true
         env:

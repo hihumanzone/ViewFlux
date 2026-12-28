@@ -1,0 +1,58 @@
+name: Package macOS Job
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        required: true
+        type: string
+      release_tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package macOS (${{ inputs.runner }})
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build and Package (mac)
+        run: npm run dist:mac
+
+      - name: Verify all 4 macOS artifacts exist
+        run: |
+          set -euo pipefail
+          for pattern in 'release/*-arm64.dmg' 'release/*-arm64.zip' 'release/*-x64.dmg' 'release/*-x64.zip'; do
+            if ! compgen -G "$pattern" > /dev/null; then
+              echo "::error::Missing expected macOS artifact matching $pattern"
+              exit 1
+            fi
+          done
+          ls -lh release/*.dmg release/*.zip
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: viewflux-mac
+          path: |
+            release/*.dmg
+            release/*.zip
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
